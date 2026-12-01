@@ -1,0 +1,339 @@
+"""Tests for scripts/ecdiag.py. Standard library only: python -m unittest discover -s tests"""
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
+import ecdiag  # noqa: E402
+
+
+def run(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = ecdiag.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+class CsvCase(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def csv(self, text, name='c.csv'):
+        path = os.path.join(self.dir.name, name)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return path
+
+    def localise(self, text, baseline=None):
+        now = ecdiag.read_counters(self.csv(text))
+        before = ecdiag.read_counters(self.csv(baseline, 'b.csv')) if baseline else None
+        return ecdiag.localise(now, before)
+
+
+class AlStatusCode(unittest.TestCase):
+    def test_known_code(self):
+        d = ecdiag.decode_al(0x001B)
+        self.assertTrue(d['known'])
+        self.assertIn('watchdog', d['meaning'].lower())
+        self.assertIn('never set it to 0', d['check'])
+
+    def test_unknown_code_does_not_borrow_a_neighbour(self):
+        # 0x0038 sits right after the DC cycle-time codes and is in none of the lists.
+        d = ecdiag.decode_al(0x0038)
+        self.assertFalse(d['known'])
+        self.assertEqual(d['meaning'], 'Not in the table')
+        self.assertNotIn('cycle', d['check'].lower())
+
+    def test_vendor_range(self):
+        d = ecdiag.decode_al(0x8003)
+        self.assertFalse(d['known'])
+        self.assertIn('Vendor-specific', d['meaning'])
+
+    def test_single_source_code_is_flagged(self):
+        self.assertIn('caution', ecdiag.decode_al(0x0070))
+        self.assertNotIn('caution', ecdiag.decode_al(0x0024))
+
+    def test_table_matches_the_three_lists(self):
+        # Sizes of the three lists the table was checked against (ATTRIBUTIONS.md).
+        # ethercrab also has 0x0005 'reserved', which is not an error and is left out.
+        count = lambda c: sum(1 for row in ecdiag.AL_CODES.values() if c in row[4])
+        self.assertEqual(count('B'), 52)
+        self.assertEqual(count('S'), 63)
+        self.assertEqual(count('E'), 52)
+        for code, row in ecdiag.AL_CODES.items():
+            self.assertLess(code, 0x8000)
+            self.assertIn(row[2], ecdiag._KIND)
+            self.assertTrue(row[4] and set(row[4]) <= set('BSE'))
+
+    def test_mapping_codes_hand_off_to_esi(self):
+        for code in (0x001D, 0x001E, 0x0024, 0x0025):
+            self.assertIn('ethercat-esi', ecdiag.decode_al(code)['check'])
+
+    def test_out_of_range(self):
+        with self.assertRaises(ValueError):
+            ecdiag.decode_al(0x10000)
+
+
+class AlStatus(unittest.TestCase):
+    def test_states(self):
+        for value, name in ((1, 'INIT'), (2, 'PREOP'), (3, 'BOOT'), (4, 'SAFEOP'), (8, 'OP')):
+            d = ecdiag.decode_state(value)
+            self.assertEqual(d['state'], name)
+            self.assertFalse(d['error'])
+
+    def test_error_bit(self):
+        d = ecdiag.decode_state(0x14)
+        self.assertEqual((d['state'], d['error']), ('SAFEOP', True))
+        self.assertEqual(ecdiag.decode_state(0x12)['state'], 'PREOP')
+
+    def test_warning_and_identification_bits(self):
+        d = ecdiag.decode_state(0x68)
+        self.assertEqual(d['state'], 'OP')
+        self.assertTrue(d['warning'] and d['device_identification_loaded'])
+        self.assertFalse(d['error'])
+
+    def test_invalid_state(self):
+        d = ecdiag.decode_state(0x05)
+        self.assertIsNone(d['state'])
+        self.assertFalse(d['known'])
+
+    def test_twincat_word_is_pointed_to_the_right_decoder(self):
+        self.assertTrue(any('twincat state' in n for n in ecdiag.decode_state(0x0101)['notes']))
+
+
+class DlStatus(unittest.TestCase):
+    def test_two_port_slave_in_a_line(self):
+        d = ecdiag.decode_dl(0x5A33)
+        self.assertTrue(d['eeprom_loaded_pdi_operational'] and d['pdi_watchdog_ok'])
+        links = [p['physical_link'] for p in d['ports']]
+        self.assertEqual(links, [True, True, False, False])
+        self.assertEqual([p['loop'] for p in d['ports']], ['open', 'open', 'closed', 'closed'])
+        self.assertEqual([p['communication'] for p in d['ports']], [True, True, False, False])
+
+    def test_last_slave(self):
+        # 0x56 in the high byte: only port 0 has link and is open.
+        d = ecdiag.decode_dl(0x5611)
+        self.assertEqual([p['loop'] for p in d['ports']], ['open', 'closed', 'closed', 'closed'])
+        self.assertEqual([p['physical_link'] for p in d['ports']], [True, False, False, False])
+
+
+class SdoAbort(unittest.TestCase):
+    def test_known(self):
+        self.assertIn('does not exist', ecdiag.decode_sdo(0x06020000)['meaning'])
+        self.assertIn('Subindex', ecdiag.decode_sdo(0x06090011)['meaning'])
+
+    def test_unknown_points_at_the_ads_mixup(self):
+        d = ecdiag.decode_sdo(0x00000705)
+        self.assertFalse(d['known'])
+        self.assertIn('ADS', d['check'])
+
+    def test_block_mode_codes_are_flagged(self):
+        self.assertIn('caution', ecdiag.decode_sdo(0x05040003))
+
+    def test_all_codes_are_32_bit_class_codes(self):
+        for code in ecdiag.SDO_ABORTS:
+            self.assertIn(code >> 24, (0x05, 0x06, 0x08))
+
+
+class TwinCat(unittest.TestCase):
+    def test_healthy_slave(self):
+        d = ecdiag.decode_tc_state(0x0008)
+        self.assertTrue(d['healthy'])
+        self.assertEqual(d['flags'], [])
+
+    def test_init_not_present(self):
+        d = ecdiag.decode_tc_state(0x0101)
+        self.assertEqual(d['state'], 'INIT')
+        self.assertEqual(len(d['flags']), 1)
+        self.assertIn('not present', d['flags'][0])
+
+    def test_missing_link_names_the_port(self):
+        d = ecdiag.decode_tc_state(0x2408)   # OP, missing link, port B
+        self.assertEqual(d['ports'], ['B'])
+        self.assertIn('link missing', d['flags'][0])
+
+    def test_vprs_and_error(self):
+        d = ecdiag.decode_tc_state(0x0032)
+        self.assertEqual(d['state'], 'PREOP')
+        self.assertEqual(len(d['flags']), 2)
+
+    def test_devstate(self):
+        self.assertTrue(ecdiag.decode_tc_devstate(0)['healthy'])
+        d = ecdiag.decode_tc_devstate(0x1400)
+        self.assertEqual(len(d['flags']), 2)
+        self.assertTrue(any('DC not in sync' in f for f in d['flags']))
+        self.assertFalse(ecdiag.decode_tc_devstate(0x4000)['known'])
+
+
+LINE = '''slave,A_rx,B_rx,A_fwd
+1,0,0,0
+2,0,0,0
+3,37,0,0
+4,0,0,35
+5,0,0,34
+'''
+
+
+class Localise(CsvCase):
+    def test_line_first_initial_error_wins(self):
+        r = self.localise(LINE)
+        self.assertEqual(r['verdict'], 'fault')
+        self.assertEqual((r['fault']['slave'], r['fault']['letter']), ('3', 'A'))
+        self.assertEqual(r['fault']['segment'], 'between slave 2 and slave 3 port A')
+        self.assertEqual(r['also'], [])          # forwarded errors are not faults
+        self.assertEqual(r['topology'], 'assumed')
+
+    def test_highest_count_is_not_the_fault(self):
+        r = self.localise('slave,A_crc\n1,0\n2,3\n3,200\n')
+        self.assertEqual(r['fault']['slave'], '2')
+        self.assertEqual([a['slave'] for a in r['also']], ['3'])
+
+    def test_return_path_error_is_the_cable_behind_the_slave(self):
+        # Slave 2 port B hears the frame coming back from slave 3.
+        r = self.localise('slave,A_invalid,B_invalid\n1,0,0\n2,0,5\n3,0,0\n')
+        self.assertEqual((r['fault']['slave'], r['fault']['letter']), ('2', 'B'))
+        self.assertIn('slave 3 port A', r['fault']['segment'])
+
+    def test_frame_order_is_a_d_b_c(self):
+        # Slave 1 has a slave on each of D, B and C; all three cables are bad. The frame
+        # reaches the one on D first, whatever order the file lists them in.
+        r = self.localise(
+            'slave,prev,prev_port,A_invalid\n'
+            '1,master,,0\n'
+            '2,1,C,7\n'
+            '3,1,B,7\n'
+            '4,1,D,7\n')
+        self.assertEqual(r['topology'], 'given')
+        self.assertEqual(r['fault']['slave'], '4')
+        self.assertEqual([a['slave'] for a in r['also']], ['3', '2'])
+        self.assertEqual(r['fault']['segment'], 'between slave 1 port D and slave 4 port A')
+
+    def test_branch_is_walked_before_the_parents_next_port(self):
+        # 1 - 2 on B, 2 has 3 behind it; 4 hangs off C of 1. Path: 1A 2A 3A 2B 1B 4A 1C.
+        r = self.localise(
+            'slave,prev,prev_port,A_invalid,B_invalid,C_invalid\n'
+            '1,master,,0,0,2\n'
+            '2,1,B,0,3,\n'
+            '3,2,B,0,,\n'
+            '4,1,C,0,,\n')
+        self.assertEqual((r['fault']['slave'], r['fault']['letter']), ('2', 'B'))
+        self.assertEqual([(a['slave'], a['letter']) for a in r['also']], [('1', 'C')])
+
+    def test_both_ends_of_one_cable_are_one_finding(self):
+        r = self.localise('slave,prev,prev_port,A_invalid,B_invalid\n'
+                          '1,master,,0,4\n2,1,B,6,\n')
+        self.assertEqual(r['fault']['slave'], '2')
+        self.assertTrue(r['fault']['both_directions'])
+        self.assertEqual(r['also'], [])
+
+    def test_fault_between_master_and_first_slave(self):
+        r = self.localise('slave,A_rx\n1,12\n2,0\n')
+        self.assertIn("master's network port", r['fault']['segment'])
+
+    def test_forwarded_only_is_not_located(self):
+        r = self.localise('slave,A_invalid,A_fwd\n1,0,0\n2,0,9\n')
+        self.assertEqual(r['verdict'], 'forwarded-only')
+        self.assertIsNone(r['fault'])
+
+    def test_clean(self):
+        r = self.localise('slave,A_invalid,A_fwd\n1,0,0\n2,0,0\n')
+        self.assertEqual(r['verdict'], 'clean')
+        self.assertTrue(any('TwinCAT' in n for n in r['notes']))
+
+    def test_lost_link_only(self):
+        r = self.localise('slave,A_invalid,A_lost\n1,0,0\n2,0,3\n')
+        self.assertEqual(r['verdict'], 'lost-link')
+        self.assertEqual(r['lost_link'][0]['slave'], '2')
+
+    def test_baseline_removes_old_counts(self):
+        before = 'slave,A_invalid\n1,0\n2,40\n3,2\n'
+        now = 'slave,A_invalid\n1,0\n2,40\n3,9\n'
+        r = self.localise(now, before)
+        self.assertEqual(r['fault']['slave'], '3')
+        self.assertEqual(r['fault']['count'], 7)
+        self.assertFalse(any('One reading' in n for n in r['notes']))
+
+    def test_baseline_cleared_in_between(self):
+        r = self.localise('slave,A_invalid\n1,3\n', 'slave,A_invalid\n1,50\n')
+        self.assertEqual(r['fault']['count'], 3)
+        self.assertTrue(any('cleared in between' in n for n in r['notes']))
+
+    def test_saturation_is_reported(self):
+        r = self.localise('slave,A_invalid\n1,255\n')
+        self.assertTrue(any('at least 255' in n for n in r['notes']))
+
+    def test_single_counter_hint(self):
+        r = self.localise('slave,A_invalid,A_rx\n1,0,8\n')
+        self.assertIn('hint', r['fault'])
+        r = self.localise('slave,A_invalid,A_rx\n1,8,8\n')
+        self.assertNotIn('hint', r['fault'])
+
+    def test_semicolons_comments_names_and_number_ports(self):
+        r = self.localise('# exported from a spreadsheet\n'
+                          'Slave;Name;Prev;Prev_Port;0_invalid;1_invalid\n'
+                          '1;Coupler;master;;0;0\n'
+                          '2;Drive;1;1;0x05;\n')
+        self.assertEqual(r['fault']['segment'],
+                         'between slave 1 (Coupler) port B and slave 2 (Drive) port A')
+
+    def test_bad_input(self):
+        for text in ('name,A_rx\nx,1\n',                       # no slave column
+                     'slave,A_rx\n1,0\n1,0\n',                 # duplicate
+                     'slave,A_rx\n1,300\n',                    # not 8 bit
+                     'slave,A_rx\n1,many\n',
+                     'slave,A_errors\n1,0\n',                  # unknown column
+                     'slave,prev,A_rx\n1,master,0\n2,9,0\n',   # prev not in the file
+                     'slave,prev,A_rx\n1,master,0\n2,master,0\n',
+                     'slave,prev,prev_port,A_rx\n1,master,,0\n2,1,A,0\n',
+                     'slave,prev,prev_port,A_rx\n1,master,,0\n2,1,B,0\n3,1,B,0\n',
+                     'slave,prev,A_rx\n1,master,0\n2,3,0\n3,2,0\n'):   # loop
+            with self.assertRaises(ecdiag.InputError, msg=text):
+                self.localise(text)
+
+
+class CommandLine(CsvCase):
+    def test_exit_codes(self):
+        self.assertEqual(run('al', '0x001B')[0], 0)
+        self.assertEqual(run('al', '0x0038')[0], 1)
+        self.assertEqual(run('al', 'zz')[0], 2)
+        self.assertEqual(run('al')[0], 2)
+        self.assertEqual(run()[0], 2)
+        self.assertEqual(run('localise', self.csv(LINE))[0], 1)
+        self.assertEqual(run('localise', self.csv('slave,A_rx\n1,0\n'))[0], 0)
+        self.assertEqual(run('localise', os.path.join(self.dir.name, 'missing.csv'))[0], 2)
+
+    def test_value_forms(self):
+        for text in ('0x001B', '16#001B', '27', '1B', '0x00_1B'):
+            self.assertIn('0x001B', run('al', text)[1], text)
+
+    def test_json(self):
+        code, out, _ = run('al', '0x0024', '--json')
+        self.assertEqual(json.loads(out)['hex'], '0x0024')
+        code, out, _ = run('localise', self.csv(LINE), '--json')
+        self.assertEqual(json.loads(out)['fault']['slave'], '3')
+
+    def test_text_report_names_the_segment(self):
+        out = run('localize', self.csv(LINE))[1]
+        self.assertIn('FAULT LOCATION: between slave 2 and slave 3 port A', out)
+
+    def test_list_and_twincat(self):
+        self.assertIn('0x001B', run('al', '--list')[1])
+        self.assertIn('0x06020000', run('sdo', '--list')[1])
+        self.assertIn('not present', run('twincat', 'state', '0x0101')[1])
+        self.assertIn('SAFEOP', run('twincat', 'devstate', '0x0400')[1])
+
+    def test_output_is_ascii(self):
+        for argv in (('al', '--list'), ('sdo', '--list'), ('dl', '0x5A33'),
+                     ('localise', self.csv(LINE))):
+            run(*argv)[1].encode('ascii')
+        for code in ecdiag.AL_CODES:
+            run('al', hex(code))[1].encode('ascii')
+
+
+if __name__ == '__main__':
+    unittest.main()
