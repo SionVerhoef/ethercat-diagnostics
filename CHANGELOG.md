@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `evals/field-test/`: a brief for one sitting at a TwinCAT test bench that settles the open
+  points of `references/masters/twincat.md` and checks `localise` against one induced
+  fault, with a results template and a read-only helper that lists the port attributes in
+  the project files.
 - `scripts/ecdiag.py`: decoders for the AL status code, AL status, DL status, SDO abort
   codes and TwinCAT's slave `State` and master `DevState` words, and `localise`, which names
   the faulty cable segment from per-port error counters. Standard library only, with tests.
