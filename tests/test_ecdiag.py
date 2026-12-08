@@ -384,6 +384,122 @@ class LinkLoss(CsvCase):
             self.localise('slave,not_present\n1,0/1\n')
 
 
+def box(bid, name, info, inner='', disabled=False, phys='#x33'):
+    return ('<Box Id="%d"%s><Name>%s</Name><EtherCAT PortABoxInfo="%s" PortPhys="%s"/>%s</Box>'
+            % (bid, ' Disabled="true"' if disabled else '', name, info, phys, inner))
+
+
+# Synthetic: an EK1200 (not a slave) feeding a terminal and an EK1122 junction with a
+# branch on D (two drives, one of them followed by a disabled box) and one on B.
+BENCH_BOXES = box(10, 'Term 1 (EK1200-5000)', '#x00ffffff',
+                  box(7, 'Term 2 (EL1008)', '#x0100000a')
+                  + box(3, 'Junction 1 (EK1122)', '#x01000007', phys='#x1313'),
+                  phys='#x31') \
+    + box(20, 'Drive 1', '#x03000003', phys='#x11') \
+    + box(21, 'Drive 2', '#x01000014', phys='#x11') \
+    + box(22, 'Drive 9', '#x01000015', disabled=True) \
+    + box(30, 'Drive 3', '#x01000003', phys='#x11') \
+    + box(31, 'Drive 4', '#x0100001e', phys='#x11')
+
+
+def device_xti(boxes=BENCH_BOXES, name='Device 1 (EtherCAT)'):
+    return ('<?xml version="1.0"?>\n<TcSmItem><Device><Name>%s</Name>%s</Device></TcSmItem>'
+            % (name, boxes))
+
+
+class Topology(CsvCase):
+    EXPECTED = [(1, 'Term 2 (EL1008)', 'master', ''), (2, 'Junction 1 (EK1122)', 1, 'B'),
+                (3, 'Drive 1', 2, 'D'), (4, 'Drive 2', 3, 'B'), (5, 'Drive 3', 2, 'B'),
+                (6, 'Drive 4', 5, 'B')]
+
+    def project(self, files):
+        """files: {relative path: (text, encoding)}; returns the project folder."""
+        for rel, (text, enc) in files.items():
+            path = os.path.join(self.dir.name, 'proj', rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            data = text.encode(enc)
+            if enc == 'utf-16-le':
+                data = b'\xff\xfe' + data
+            with open(path, 'wb') as f:
+                f.write(data)
+        return os.path.join(self.dir.name, 'proj')
+
+    def rows(self, t):
+        return [(r['slave'], r['name'], r['prev'], r['prev_port']) for r in t['rows']]
+
+    def test_bench_utf8_and_utf16(self):
+        for enc in ('utf-8', 'utf-16-le'):
+            text = device_xti()
+            if enc != 'utf-8':
+                text = text.replace('<?xml version="1.0"?>', '<?xml version="1.0" encoding="utf-16"?>')
+            folder = self.project({'_Config/IO/Device 1 (EtherCAT).xti': (text, enc),
+                                   'Bench.tsproj': ('<TcSmProject><Device File="Device 1 '
+                                                    '(EtherCAT).xti"/></TcSmProject>', 'utf-8')})
+            t = ecdiag.read_topology(folder)
+            self.assertEqual(self.rows(t), self.EXPECTED, enc)
+            self.assertEqual(t['disabled'], ['Drive 9'])
+            self.assertEqual(t['not_slaves'], ['Term 1 (EK1200-5000)'])
+
+    def test_output_feeds_localise(self):
+        folder = self.project({'a.xti': (device_xti(), 'utf-8')})
+        code, out, _ = run('twincat', 'topology', folder)
+        self.assertEqual(code, 0)
+        out.encode('ascii')
+        self.assertIn('6 slaves, first Term 2 (EL1008), last Drive 4', out)
+        lines = [ln for ln in out.splitlines() if not ln.startswith('#')]
+        before = '\n'.join([lines[0] + ',A_lost'] + [ln + ',0' for ln in lines[1:]])
+        after = before.replace('5,Drive 3,2,B,0', '5,Drive 3,2,B,4')
+        r = self.localise(after, before)
+        self.assertEqual(r['lost_link'][0]['segment'],
+                         'between slave 2 (Junction 1 (EK1122)) port B and slave 5 '
+                         '(Drive 3) port A')
+
+    def test_box_named_as_not_a_slave(self):
+        boxes = BENCH_BOXES.replace('Term 1 (EK1200-5000)', 'Supply')
+        folder = self.project({'a.xti': (device_xti(boxes), 'utf-8')})
+        # Not recognised, it counts as slave 1 and shifts every number: the header line
+        # (7 slaves, first 'Supply') is what lets the user see that against the Online tab.
+        out = run('twincat', 'topology', folder)[1]
+        self.assertIn('7 slaves, first Supply', out)
+        t = ecdiag.read_topology(folder, not_slaves=['Supply'])
+        self.assertEqual(self.rows(t), self.EXPECTED)
+
+    def test_two_devices_need_a_choice(self):
+        folder = self.project({'a.xti': (device_xti(), 'utf-8'),
+                               'b.xti': (device_xti(name='Device 2 (EtherCAT)'), 'utf-8')})
+        with self.assertRaises(ecdiag.InputError) as cm:
+            ecdiag.read_topology(folder)
+        self.assertIn('--device', str(cm.exception))
+        t = ecdiag.read_topology(folder, device='Device 2 (EtherCAT)')
+        self.assertEqual(t['device'], 'Device 2 (EtherCAT)')
+
+    def test_namespace_and_non_ascii_name(self):
+        text = device_xti(BENCH_BOXES.replace('Drive 4', 'Antrieb ü')).replace(
+            '<TcSmItem>', '<TcSmItem xmlns="urn:example">')
+        folder = self.project({'a.xti': (text, 'utf-8')})
+        code, out, _ = run('twincat', 'topology', folder)
+        self.assertEqual(code, 0)
+        self.assertIn('6,Antrieb ?,5,B', out)
+        out.encode('ascii')
+
+    def test_refuses_what_it_does_not_know(self):
+        cases = {
+            'unknown port': BENCH_BOXES.replace('#x03000003', '#x04000003'),
+            'unknown upstream': BENCH_BOXES.replace('#x03000003', '#x03000063'),
+            'cabled to a disabled box': BENCH_BOXES.replace('#x0100001e', '#x01000016'),
+            'port A upstream': BENCH_BOXES.replace('#x03000003', '#x00000003'),
+            'no PortABoxInfo': BENCH_BOXES.replace('PortABoxInfo="#x0100001e" ', ''),
+            'separate file': BENCH_BOXES + '<Box Id="40" File="Box 40.xti"><Name>X</Name></Box>',
+            'duplicate Id': BENCH_BOXES.replace('Box Id="31"', 'Box Id="30"'),
+        }
+        for what, boxes in cases.items():
+            folder = self.project({'%s.xti' % what.replace(' ', '_'): (device_xti(boxes), 'utf-8')})
+            with self.assertRaises(ecdiag.InputError, msg=what):
+                ecdiag.read_topology(os.path.join(folder, '%s.xti' % what.replace(' ', '_')))
+        self.assertEqual(run('twincat', 'topology', os.path.join(self.dir.name, 'none'))[0], 2)
+        self.assertEqual(run('twincat', 'topology', self.dir.name)[0], 2)   # no device
+
+
 class CommandLine(CsvCase):
     def test_exit_codes(self):
         self.assertEqual(run('al', '0x001B')[0], 0)

@@ -125,7 +125,8 @@ have.
 That is right for a plain line and wrong as soon as a device has two outgoing ports in use
 (a coupler with a second network socket, a junction, a drive with a branch). Then fill in
 `prev` and `prev_port` for every slave; in TwinCAT both are in the slave's *Previous Port*
-field (`masters/twincat.md`). Read the port letter, never assume it: on an EK1100 the second
+field (`masters/twincat.md`), and `ecdiag.py twincat topology <project folder>` writes
+them from the project files. Read the port letter, never assume it: on an EK1100 the second
 network socket is port C, on an EK1122 the socket X2 is port B and X1 is port D.
 
 A line, raw registers:
