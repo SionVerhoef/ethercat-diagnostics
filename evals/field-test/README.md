@@ -1,5 +1,8 @@
 # Field test: one sitting at a TwinCAT bench
 
+*This brief has been run twice; its results are in `references/masters/twincat.md`. The
+points still open are in `sitting-3.md`.*
+
 **Test bench only. Never a production machine.** Two steps pull a network cable on a running
 EtherCAT network, one clears error counters and one activates a changed configuration. The
 person at the PC does all of that, by hand, on a bench where nothing can move and no output

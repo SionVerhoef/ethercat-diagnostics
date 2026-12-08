@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `evals/field-test/sitting-3.md`: a brief for the next bench sitting with only the open
+  points: the topology reader against *Previous Port*, `localise` with real not-present
+  counts, a lost link on the near side of other couplers, the *Startup Checking* mapping,
+  the `Tc2_EtherCAT` block interfaces and the master's *Topology* dialog, with a results
+  form.
 - `ecdiag.py twincat topology <project folder>`: reads the TwinCAT project files and prints
   the `slave,name,prev,prev_port` rows for `localise`, from `PortABoxInfo`. Leaves out
   disabled boxes and boxes that are not slaves (EK1200, or `--not-slave`), refuses unknown
