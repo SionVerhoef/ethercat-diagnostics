@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `ecdiag.py twincat topology <project folder>`: reads the TwinCAT project files and prints
+  the `slave,name,prev,prev_port` rows for `localise`, from `PortABoxInfo`. Leaves out
+  disabled boxes and boxes that are not slaves (EK1200, or `--not-slave`), refuses unknown
+  ports, missing or disabled upstream boxes and boxes kept in files of their own, and
+  prints the slave count and first and last name to check against the Online tab. Reads
+  UTF-8 and UTF-16; standard library only; tests use synthetic XML.
 - `references/masters/twincat.md` checked on a TwinCAT 3.1 build 4024.55 test bench: the
   Online tab's columns and buttons, *Previous Port* (read the letter: EK1122 X2 = B,
   X1 = D), the topology encoding in the project files (`PortABoxInfo`, `PortPhys`,

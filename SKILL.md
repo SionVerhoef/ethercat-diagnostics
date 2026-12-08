@@ -58,6 +58,7 @@ python3 scripts/ecdiag.py dl 0x5A33                # DL status (0x0110): link pe
 python3 scripts/ecdiag.py sdo 0x06090011           # CoE SDO abort code
 python3 scripts/ecdiag.py twincat state 0x0101     # TwinCAT slave State (InfoData.State)
 python3 scripts/ecdiag.py twincat devstate 0x0C01  # TwinCAT master DevState
+python3 scripts/ecdiag.py twincat topology <folder>  # prev/prev_port for localise, from .xti files
 python3 scripts/ecdiag.py localise counters.csv [--baseline before.csv]
 ```
 

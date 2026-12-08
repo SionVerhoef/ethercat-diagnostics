@@ -126,7 +126,16 @@ Port*. In the CSV, write `master` (or that box's own upstream slave) instead.
 
 ### The same topology in the project files
 
-`ecdiag.py` does not read project files yet. To read the topology from them by hand:
+`ecdiag.py twincat topology <project folder>` reads them, changes nothing, and prints the
+`slave,name,prev,prev_port` rows for the `localise` CSV, numbered in Online-tab order. It
+leaves out disabled boxes and EK1200 boxes (mark any other box without an Online row with
+`--not-slave "<name>"`), and stops with an error on anything it does not recognise instead
+of guessing. Its first line gives the number of slaves and the first and last name: check
+them against the Online tab, and check the *Previous Port* of one slave on a junction or a
+second coupler port, before trusting the rows. A project with more than one EtherCAT device
+needs `--device "<name>"`. The encoding below was confirmed on one build only.
+
+What it reads, for reading by hand:
 
 - Each EtherCAT device's boxes are in `_Config/IO/Device N (EtherCAT).xti` as nested `<Box>`
   elements, in the order of the I/O tree, which is the order of the Online tab. The box

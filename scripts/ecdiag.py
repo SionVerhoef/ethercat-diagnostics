@@ -7,6 +7,8 @@
     ecdiag.py sdo 0x06090011            CoE SDO abort code
     ecdiag.py twincat state 0x0101      TwinCAT per-slave 'State' word (InfoData.State)
     ecdiag.py twincat devstate 0x0C01   TwinCAT master 'DevState' word
+    ecdiag.py twincat topology <folder> prev/prev_port rows for localise, from the
+                                        project files (.xti, .tsproj); reads only
     ecdiag.py localise counters.csv     where the fault is, from per-port error counters
     ecdiag.py localise now.csv --baseline before.csv
     ecdiag.py al --list                 every AL status code this tool explains
@@ -29,9 +31,12 @@ Exit codes: 0 decoded / no errors found, 1 unknown code / errors found, 2 bad in
 """
 import argparse
 import csv
+import io
 import json
+import os
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 # --- AL status code (ESC 0x0134) ---------------------------------------------------
 #
@@ -910,6 +915,187 @@ def localise(slaves, baseline=None):
     return result
 
 
+# --- TwinCAT: topology from the project files --------------------------------------
+#
+# Checked against one project under TwinCAT 3.1 build 4024.55, box by box against the
+# Previous Port fields:
+# - the boxes of an EtherCAT device are nested <Box> elements in the order of the I/O
+#   tree, which is the order of the Online tab; the box Ids are not in that order
+# - <EtherCAT PortABoxInfo="#xPPIIIIII">: the low 24 bits are the Id of the box that
+#   port A is cabled to, the high byte is that box's port (00 = A .. 03 = D);
+#   #x00ffffff is the master
+# - a box with Disabled="true" stays in the file with an outdated PortABoxInfo
+# - a box that is not a slave (the EK1200 E-bus supply of an embedded PC) has no row in
+#   the Online tab but is still named as upstream by the box after it
+# Anything else is refused, never guessed: a wrong prev blames the wrong cable.
+
+MASTER_INFO = 0x00FFFFFF
+NOT_A_SLAVE = re.compile(r'\bEK1200\b', re.I)
+
+
+def _number(text, what):
+    t = (text or '').strip().lower()
+    try:
+        if t.startswith(('#x', '0x')):
+            return int(t[2:], 16)
+        return int(t)
+    except ValueError:
+        raise InputError('%s: not a number: %r' % (what, text))
+
+
+def _own(elem, tag):
+    """First element called tag inside elem, not looking inside nested boxes."""
+    todo = list(elem)
+    while todo:
+        e = todo.pop(0)
+        if e.tag == tag:
+            return e
+        if e.tag != 'Box':
+            todo.extend(e)
+    return None
+
+
+def _project_files(path):
+    if os.path.isfile(path):
+        return [path]
+    if not os.path.isdir(path):
+        raise InputError('no such file or folder: %s' % path)
+    out = []
+    for root, dirs, files in os.walk(path):
+        dirs.sort()
+        out += [os.path.join(root, f) for f in sorted(files)
+                if f.lower().endswith(('.xti', '.tsproj'))]
+    return out
+
+
+def _ethercat_devices(path):
+    found = []
+    for fn in _project_files(path):
+        try:
+            with open(fn, 'rb') as f:
+                root = ET.fromstring(f.read())
+        except OSError as e:
+            raise InputError('cannot read %s: %s' % (fn, e.strerror or e))
+        except ET.ParseError as e:
+            raise InputError('%s: not readable as XML (%s)' % (fn, e))
+        for e in root.iter():
+            if isinstance(e.tag, str) and '}' in e.tag:
+                e.tag = e.tag.split('}', 1)[1]    # drop an XML namespace, if any
+        for dev in root.iter('Device'):
+            boxes = list(dev.iter('Box'))
+            if any(_own(b, 'EtherCAT') is not None for b in boxes):
+                name = _own(dev, 'Name')
+                found.append(((name.text or '').strip() if name is not None
+                              else os.path.basename(fn), boxes))
+    return found
+
+
+def read_topology(path, device=None, not_slaves=()):
+    """prev/prev_port per slave of one EtherCAT device, from TwinCAT project files."""
+    found = _ethercat_devices(path)
+    if not found:
+        raise InputError('no EtherCAT device with boxes in %s. Give the folder that holds '
+                         'the .tsproj; boxes kept in files of their own are not read.' % path)
+    names = [n for n, _ in found]
+    if device is not None:
+        found = [d for d in found if d[0] == device]
+        if not found:
+            raise InputError('no EtherCAT device named %r; found: %s'
+                             % (device, '; '.join(names)))
+    if len(found) > 1:
+        raise InputError('more than one EtherCAT device: %s. Choose one with --device.'
+                         % '; '.join(names))
+    dev_name, elems = found[0]
+
+    boxes, order = {}, []
+    for b in elems:
+        nm = _own(b, 'Name')
+        name = (nm.text or '').strip() if nm is not None else ''
+        bid = _number(b.get('Id'), 'box %r: Id' % name)
+        if bid in boxes:
+            raise InputError('box Id %d appears twice (%r and %r)'
+                             % (bid, boxes[bid]['name'], name))
+        ecat = _own(b, 'EtherCAT')
+        attrs = list(ecat.attrib.values()) if ecat is not None else []
+        rec = {'id': bid, 'name': name,
+               'disabled': (b.get('Disabled') or '').lower() == 'true',
+               'slave': not (name in not_slaves or NOT_A_SLAVE.search(name)
+                             or any(NOT_A_SLAVE.search(v) for v in attrs)),
+               'info': ecat.get('PortABoxInfo') if ecat is not None else None}
+        if ecat is None and rec['slave'] and not rec['disabled']:
+            if b.get('File'):
+                raise InputError('box %r is kept in a file of its own (%s): not read by '
+                                 'this tool' % (name, b.get('File')))
+            raise InputError('box %r has no <EtherCAT> element' % name)
+        boxes[bid] = rec
+        order.append(rec)
+
+    def upstream(rec, seen):
+        if rec['info'] is None:
+            raise InputError('box %r has no PortABoxInfo' % rec['name'])
+        v = _number(rec['info'], 'box %r: PortABoxInfo' % rec['name'])
+        if v == MASTER_INFO:
+            return None, None
+        port, uid = v >> 24, v & 0xFFFFFF
+        if port > 3:
+            raise InputError('box %r: PortABoxInfo %s names port %d; only 0-3 (A-D) are '
+                             'known' % (rec['name'], rec['info'], port))
+        up = boxes.get(uid)
+        if up is None:
+            raise InputError('box %r: PortABoxInfo %s names box Id %d, which is not in '
+                             'device %r' % (rec['name'], rec['info'], uid, dev_name))
+        if up['disabled']:
+            raise InputError('box %r is cabled to %r, which is disabled'
+                             % (rec['name'], up['name']))
+        if not up['slave']:
+            if up['id'] in seen:
+                raise InputError('PortABoxInfo forms a loop at box %r' % up['name'])
+            return upstream(up, seen | {up['id']})
+        if port == 0:
+            raise InputError('box %r: PortABoxInfo %s names port A of %r, which is an IN '
+                             'port' % (rec['name'], rec['info'], up['name']))
+        return up, port
+
+    slaves = [r for r in order if r['slave'] and not r['disabled']]
+    if not slaves:
+        raise InputError('device %r has no enabled slave' % dev_name)
+    for i, r in enumerate(slaves, 1):
+        r['no'] = i
+    rows = []
+    for r in slaves:
+        up, port = upstream(r, {r['id']})
+        rows.append({'slave': r['no'], 'name': r['name'],
+                     'prev': 'master' if up is None else up['no'],
+                     'prev_port': '' if up is None else PORT_LETTER[port]})
+    return {'device': dev_name, 'rows': rows,
+            'disabled': [r['name'] for r in order if r['disabled']],
+            'not_slaves': [r['name'] for r in order if not r['slave'] and not r['disabled']]}
+
+
+def print_topology(t):
+    def ascii_(text):
+        return text.encode('ascii', 'replace').decode('ascii')
+    rows = t['rows']
+    print('# TwinCAT topology of %s: %d slaves, first %s, last %s.'
+          % (ascii_(t['device']), len(rows), ascii_(rows[0]['name']), ascii_(rows[-1]['name'])))
+    print('# Check against the Online tab: the same number of rows, the same first and last')
+    print('# name, and the Previous Port of one slave on a junction or a second coupler port.')
+    if t['disabled']:
+        print('# Left out, disabled: %s' % ascii_('; '.join(t['disabled'])))
+    if t['not_slaves']:
+        print('# Left out, not a slave (its slaves are cabled to its upstream): %s'
+              % ascii_('; '.join(t['not_slaves'])))
+    if any(ascii_(r['name']) != r['name'] for r in rows):
+        print('# Characters outside ASCII in names are shown as "?".')
+    print('# Add the counter columns (A_crc, A_lost, not_present, ...) for localise.')
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator='\n')
+    w.writerow(['slave', 'name', 'prev', 'prev_port'])
+    for r in rows:
+        w.writerow([r['slave'], ascii_(r['name']), r['prev'], r['prev_port']])
+    sys.stdout.write(out.getvalue())
+
+
 # --- Output ------------------------------------------------------------------------
 
 def _wrap(text, indent='  ', width=88):
@@ -1057,9 +1243,16 @@ def main(argv=None):
         p.add_argument('--json', action='store_true')
         if name in ('al', 'sdo'):
             p.add_argument('--list', action='store_true', help='print the whole table')
-    tc = sub.add_parser('twincat', help='TwinCAT words: state, devstate')
-    tc.add_argument('word', choices=sorted(TC_DECODERS))
-    tc.add_argument('values', nargs='+', metavar='value')
+    tc = sub.add_parser('twincat', help='TwinCAT words: state, devstate; topology '
+                        'from the project files')
+    tc.add_argument('word', choices=sorted(TC_DECODERS) + ['topology'])
+    tc.add_argument('values', nargs='+', metavar='value',
+                    help='values to decode, or for topology the project folder')
+    tc.add_argument('--device', help='topology: the EtherCAT device, by its name in the '
+                    'I/O tree, when the project has more than one')
+    tc.add_argument('--not-slave', action='append', default=[], metavar='NAME',
+                    help='topology: a box, by name, that is not an EtherCAT slave (no row '
+                    'in the Online tab). EK1200 boxes are recognised without it')
     tc.add_argument('--json', action='store_true')
     lo = sub.add_parser('localise', aliases=['localize'],
                         help='fault location from per-port error counters (CSV)')
@@ -1080,6 +1273,15 @@ def main(argv=None):
             else:
                 print_localised(r)
             return 0 if r['verdict'] == 'clean' else 1
+        if args.cmd == 'twincat' and args.word == 'topology':
+            if len(args.values) != 1:
+                raise InputError('topology takes one project folder (or one .xti/.tsproj)')
+            t = read_topology(args.values[0], args.device, args.not_slave)
+            if args.json:
+                print(json.dumps(t, indent=2))
+            else:
+                print_topology(t)
+            return 0
         if getattr(args, 'list', False):
             table = AL_CODES if args.cmd == 'al' else SDO_ABORTS
             width = 4 if args.cmd == 'al' else 8
