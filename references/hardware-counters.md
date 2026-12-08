@@ -80,6 +80,12 @@ RX-error counter together. Only one of the two counting leans towards one of the
 a damaged cable, or the device at the other end losing power. If it rises when a drive or a
 conveyor starts, suspect cable movement or interference there.
 
+A link that drops cleanly leaves **no frame error**: on a test bench, cable pulls raised no
+invalid-frame, RX or forwarded count anywhere. The evidence is the lost-link counter and the
+master's record of which slaves went missing. Often only one end of the connection counts
+the lost link (on that bench an EK1122 junction did not count on its own side), so a count
+on one side still names the connection.
+
 ## When a count is a fault
 
 - A few counts right after power-up, or when a neighbouring device is switched off or
@@ -110,6 +116,7 @@ starting with `#` are comments.
 | `A_fwd` … `D_fwd` | Forwarded RX error counter, 0x0308 + p |
 | `A_lost` … `D_lost` | Lost link counter, 0x0310 + p |
 | `A_crc` … `D_crc` | A per-port error count shown by the master, when the raw registers are not available |
+| `not_present` | Per slave: how often the master lost it. In TwinCAT the second number of the Online tab's `Changes` column. Used only with `--baseline` |
 
 Leave a cell empty when the value was not read; empty is not zero. Use only the columns you
 have.
@@ -118,7 +125,8 @@ have.
 That is right for a plain line and wrong as soon as a device has two outgoing ports in use
 (a coupler with a second network socket, a junction, a drive with a branch). Then fill in
 `prev` and `prev_port` for every slave; in TwinCAT both are in the slave's *Previous Port*
-field (`masters/twincat.md`).
+field (`masters/twincat.md`). Read the port letter, never assume it: on an EK1100 the second
+network socket is port C, on an EK1122 the socket X2 is port B and X1 is port D.
 
 A line, raw registers:
 
@@ -143,6 +151,11 @@ slave,name,prev,prev_port,A_crc,B_crc,C_crc
 ```
 
 Result: between Coupler 1 port C and Coupler 2 port A, in both directions.
+
+**Slaves that went missing.** With a `not_present` column in both readings, the first slave
+in path order whose count rose, with every slave behind it rising at least as much, sits
+behind the break: the tool names the connection into it. If the slaves behind it did not all
+rise, it reports only a suspicion (the slave itself may have restarted or lost its supply).
 
 Not supported: cable redundancy (a second cable from the last slave back to the master) and
 hot-connect groups that are absent.

@@ -296,6 +296,94 @@ class Localise(CsvCase):
                 self.localise(text)
 
 
+def bench(lost_d, np_behind, lost_u=0, np_d=None, extra=''):
+    """Synthetic network: a line of terminals into a junction (slave 4) with a branch on
+    D (slaves 5-6) and one on B (slaves 7-9). Slave 7 is the far end of the test cable."""
+    np_d = np_behind if np_d is None else np_d
+    rows = [
+        '1,Term 1,master,,0,,1',
+        '2,Term 2,1,B,0,,1',
+        '3,Term 3,2,B,0,,1',
+        '4,Junction,3,B,0,%d,1' % lost_u,
+        '5,Drive 1,4,D,0,,1',
+        '6,Drive 2,5,B,0,,1',
+        '7,Drive 3,4,B,%d,,%d' % (lost_d, np_d),
+        '8,Drive 4,7,B,0,,%d' % np_behind,
+        '9,Drive 5,8,B,0,,%d' % np_behind,
+    ]
+    return 'slave,name,prev,prev_port,A_lost,B_lost,not_present\n' + '\n'.join(rows) + '\n' + extra
+
+
+class LinkLoss(CsvCase):
+    """A clean pull at the far end of one cable: no frame errors anywhere."""
+    SEGMENT = 'between slave 4 (Junction) port B and slave 7 (Drive 3) port A'
+
+    def test_not_present_names_the_connection(self):
+        r = self.localise(bench(11, 6), bench(6, 1))
+        self.assertEqual(r['verdict'], 'lost-link')
+        self.assertEqual(len(r['dropouts']), 1)
+        d = r['dropouts'][0]
+        self.assertEqual((d['segment'], d['count'], d['behind']), (self.SEGMENT, 5, 2))
+        self.assertTrue(d['certain'])
+
+    def test_lost_link_on_one_side_only(self):
+        # The junction does not count its own side; the far end does.
+        r = self.localise(bench(11, 6), bench(6, 1))
+        self.assertEqual([(a['slave'], a['letter'], a['counters']['lost'])
+                          for a in r['lost_link']], [('7', 'A', 5)])
+        self.assertEqual(r['lost_link'][0]['segment'], self.SEGMENT)
+
+    def test_not_present_alone(self):
+        r = self.localise(bench(0, 6).replace(',0,,', ',,,'), bench(0, 1).replace(',0,,', ',,,'))
+        self.assertEqual(r['verdict'], 'dropout')
+        self.assertEqual(r['dropouts'][0]['segment'], self.SEGMENT)
+
+    def test_slave_alone_is_only_a_suspicion(self):
+        # Drive 3 went missing, the slaves behind it did not: not a broken connection.
+        r = self.localise(bench(6, 1, np_d=4), bench(6, 1))
+        d = r['dropouts'][0]
+        self.assertEqual(d['slave'], '7')
+        self.assertFalse(d['certain'])
+        self.assertIn('suspicion', d['reason'])
+
+    def test_a_second_break_further_down(self):
+        # Two more dropouts behind slave 8 than at slave 7: a fault of its own.
+        now = bench(6, 3).replace('8,Drive 4,7,B,0,,3', '8,Drive 4,7,B,0,,5')
+        now = now.replace('9,Drive 5,8,B,0,,3', '9,Drive 5,8,B,0,,5')
+        r = self.localise(now, bench(6, 1))
+        self.assertEqual([(d['slave'], d['count']) for d in r['dropouts']], [('7', 2), ('8', 2)])
+
+    def test_not_present_needs_a_baseline(self):
+        r = self.localise(bench(0, 1))
+        self.assertEqual(r['dropouts'], [])
+        self.assertTrue(any('--baseline' in n and 'not_present' in n for n in r['notes']))
+
+    def test_count_missing_from_the_baseline_is_not_a_rise(self):
+        before = bench(0, 1).replace(',0,,1\n', ',,,1\n')
+        r = self.localise(bench(5, 1), before)
+        self.assertEqual(r['lost_link'][0]['counters']['lost'], 5)
+        self.assertTrue(any('Not read in the baseline' in n and 'slave 7' in n
+                            for n in r['notes']))
+
+    def test_crc_only_after_a_pull_asks_for_link_data(self):
+        r = self.localise('slave,A_crc,B_crc\n1,0,0\n2,0,\n', 'slave,A_crc,B_crc\n1,0,0\n2,0,\n')
+        self.assertEqual(r['verdict'], 'clean')
+        self.assertTrue(any('leaves no frame error' in n for n in r['notes']))
+        self.assertFalse(any('clears' in n for n in r['notes']))
+
+    def test_text_report(self):
+        code, out, _ = run('localise', self.csv(bench(11, 6)),
+                           '--baseline', self.csv(bench(6, 1), 'b.csv'))
+        self.assertEqual(code, 1)
+        self.assertIn('Went missing together', out)
+        self.assertIn('5 times, with the 2 slaves behind it', ' '.join(out.split()))
+        out.encode('ascii')
+
+    def test_bad_not_present(self):
+        with self.assertRaises(ecdiag.InputError):
+            self.localise('slave,not_present\n1,0/1\n')
+
+
 class CommandLine(CsvCase):
     def test_exit_codes(self):
         self.assertEqual(run('al', '0x001B')[0], 0)

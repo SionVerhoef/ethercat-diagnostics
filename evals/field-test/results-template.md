@@ -15,7 +15,7 @@ Status per step: `CONFIRMED`, `DIFFERENT`, `PARTIAL` or `NOT RUN` (with the reas
 |---|---|
 | Date | |
 | Commit of this repository (`git rev-parse --short HEAD`) | |
-| TwinCAT build (XAE, *Help > About*) | |
+| TwinCAT build (toolbar, or a TwinCAT line in *Help > About*) | |
 | Runtime on | local PC / bench IPC (model only) |
 | Tested on a bench, nothing connected that can move | yes / no |
 
@@ -100,7 +100,8 @@ Complete output of `ecdiag.py localise after.csv --baseline before.csv`:
 ```
 ```
 
-- Does *FAULT LOCATION* name the connection between U and D, and only that?
+- Does the tool name the connection between U and D, and only that (*FAULT LOCATION*,
+  *Lost link* or *Went missing together*)?
 
 ## 5. Where the AL status code shows
 
@@ -118,7 +119,7 @@ While the cable was out:
 
 After plugging in again:
 
-Logger lines, in order (names replaced, NetIds removed):
+Output window lines (TwinCAT source), in order (names replaced, NetIds removed):
 
 ```
 ```
@@ -169,8 +170,9 @@ Complete output of `ecdiag.py localise raw-after.csv --baseline raw-before.csv`:
 ```
 ```
 
-- Does *FAULT LOCATION* name the connection between U and D, and only that?
-- Did the clear button set the register columns back to zero?
+- Does the tool name the connection between U and D, and only that (*FAULT LOCATION*,
+  *Lost link* or *Went missing together*)?
+- Did the clear button set the register columns back to zero, `0310`/`0312` included?
 - *Log CRC Counters* ticked again and network in OP: yes / no
 
 ## 7. The topology in the project files

@@ -515,12 +515,20 @@ def decode_tc_devstate(value):
 #   A_lost .. D_lost         lost link counter                   (0x0310 + port)
 #   A_crc .. D_crc           a per-port error count shown by the master, when the
 #                            raw registers are not available
+#   not_present              per slave: how often the master lost it (TwinCAT: the
+#                            second number of the Online tab's 'Changes' column)
 #
 # Blank = not read. The method (ESC datasheet, section I, chapters 3.2 and 14): an
 # error is counted in 'invalid'/'rx' only by the first slave that sees it; every slave
 # after that counts it as 'forwarded'. A frame passes the ports of a slave in the
 # order A, D, B, C. So the fault is at the first port, walking the path the frame
 # takes, whose invalid/rx counter is not zero.
+#
+# A link that drops cleanly (connector pulled, device without power) leaves no frame
+# error. It shows in the lost-link counter, often on one side of the connection only,
+# and in the master's count of how often each slave went missing: a break takes every
+# slave behind it away together. So the first slave, in path order, whose not_present
+# count rose while every slave behind it rose at least as much, sits behind the break.
 
 COUNTER_KINDS = ('invalid', 'rx', 'fwd', 'lost', 'crc')
 
@@ -551,6 +559,16 @@ def _count(text, what):
     return v
 
 
+def _times(text, what):
+    """A not-present count: any whole number, not limited to 8 bits."""
+    t = text.strip()
+    if not t:
+        return None
+    if not t.isdigit():
+        raise InputError('%s: not_present must be a whole number, got %r' % (what, text))
+    return int(t)
+
+
 def read_counters(path):
     """Return the slaves of a counter file as a list of dicts, in file order."""
     try:
@@ -565,7 +583,7 @@ def read_counters(path):
     header = [h.strip().lower() for h in rows[0]]
     if 'slave' not in header:
         raise InputError('%s: the header needs a "slave" column' % path)
-    known = {'slave', 'name', 'prev', 'prev_port'}
+    known = {'slave', 'name', 'prev', 'prev_port', 'not_present'}
     cols = {}
     for i, h in enumerate(header):
         m = re.match(r'^([abcd0-3])_(%s)$' % '|'.join(COUNTER_KINDS), h)
@@ -573,7 +591,8 @@ def read_counters(path):
             cols[i] = (_port(m.group(1), 'header'), m.group(2))
         elif h not in known:
             raise InputError('%s: unknown column %r. Counter columns are named like '
-                             'A_invalid, B_rx, C_fwd, D_lost, A_crc.' % (path, rows[0][i]))
+                             'A_invalid, B_rx, C_fwd, D_lost, A_crc; per slave '
+                             'not_present.' % (path, rows[0][i]))
     slaves, seen = [], set()
     for n, row in enumerate(rows[1:], 2):
         cell = dict(zip(header, (c.strip() for c in row)))
@@ -591,7 +610,9 @@ def read_counters(path):
         pp = cell.get('prev_port', '')
         slaves.append({'id': sid, 'name': cell.get('name', ''), 'prev': cell.get('prev', ''),
                        'prev_port': _port(pp, '%s row %d prev_port' % (path, n)) if pp else None,
-                       'counters': counters})
+                       'counters': counters,
+                       'not_present': _times(cell.get('not_present', ''),
+                                             '%s row %d' % (path, n))})
     return slaves
 
 
@@ -696,6 +717,43 @@ def _segment(ev):
     return text
 
 
+def _dropouts(slaves, events, rise):
+    """Slaves at the top of a group that went missing together, in path order."""
+    order = [ev['slave'] for ev in events if ev['port'] == 0]
+    behind = {s['id']: [] for s in slaves}
+    for s in order:
+        p = s['parent']
+        while p is not None:
+            behind[p['id']].append(s)
+            p = p['parent']
+    out = []
+    for s in order:
+        r = rise.get(s['id'])
+        if not r:
+            continue
+        parent = s['parent']
+        up = rise.get(parent['id']) if parent else 0
+        if up is not None and up >= r:
+            continue              # dropped out with the slave before it, nothing more
+        ev = next(e for e in events if e['slave'] is s and e['port'] == 0)
+        after = [rise.get(b['id']) for b in behind[s['id']]]
+        item = {'slave': s['id'], 'name': s['name'], 'segment': _segment(ev),
+                'count': r - (up or 0), 'behind': len(after), 'certain': True}
+        if up:
+            item['count_note'] = ('%d more often than the slave before it' % item['count'])
+        if any(a is not None and a < r for a in after):
+            item['certain'] = False
+            item['reason'] = ('Only a suspicion: not every slave behind it went missing as '
+                              'often, which a broken connection would have caused. The '
+                              'slave itself may have restarted or lost its supply.')
+        elif up is None:
+            item['certain'] = False
+            item['reason'] = ('The slave before it has no count, so the break may be '
+                              'further upstream.')
+        out.append(item)
+    return out
+
+
 def localise(slaves, baseline=None):
     events, assumed, warnings = _build_path(slaves)
     notes = list(warnings)
@@ -705,7 +763,7 @@ def localise(slaves, baseline=None):
         if unknown:
             notes.append('Not in the baseline, taken as starting from 0: slave %s.'
                          % ', '.join(unknown))
-    saturated, cleared = [], []
+    saturated, cleared, unread = [], [], []
 
     def value(s, port, kind):
         now = s['counters'].get((port, kind))
@@ -716,11 +774,40 @@ def localise(slaves, baseline=None):
             saturated.append(where)
         if base is None:
             return now
+        if s['id'] in base and (port, kind) not in base[s['id']]:
+            if now:
+                unread.append(where)
+            return now
         before = base.get(s['id'], {}).get((port, kind), 0)
         if now < before:
             cleared.append(where)
             return now
         return now - before
+
+    has_np = any(s['not_present'] is not None for s in slaves)
+    dropouts = []
+    if has_np and base is None:
+        notes.append('The not_present counts were not used: they only mean something '
+                     'as the rise between two readings (TwinCAT counts the start-up '
+                     'once, so every slave reads 1 to begin with). Pass an earlier '
+                     'reading as --baseline.')
+    elif has_np:
+        base_np = {s['id']: s['not_present'] for s in baseline}
+        rise = {}
+        for s in slaves:
+            now, before = s['not_present'], base_np.get(s['id'])
+            if now is None:
+                rise[s['id']] = None
+            elif before is None:
+                rise[s['id']] = now
+                if now:
+                    unread.append('%s not_present' % _label(s))
+            elif now < before:
+                rise[s['id']] = now
+                cleared.append('%s not_present' % _label(s))
+            else:
+                rise[s['id']] = now - before
+        dropouts = _dropouts(slaves, events, rise)
 
     kinds_seen = {k for s in slaves for _, k in s['counters']}
     findings, lost, forwarded = [], [], []
@@ -749,7 +836,8 @@ def localise(slaves, baseline=None):
 
     result = {'slaves': len(slaves), 'notes': notes,
               'topology': 'assumed' if assumed else 'given', 'baseline': base is not None,
-              'fault': None, 'also': [], 'lost_link': lost, 'verdict': 'clean'}
+              'fault': None, 'also': [], 'lost_link': lost, 'dropouts': dropouts,
+              'verdict': 'clean'}
     if assumed and len(slaves) > 1:
         notes.append('No prev/prev_port given: assumed one line, each slave cabled to '
                      'the row above. That is wrong for a network with junctions or '
@@ -783,6 +871,8 @@ def localise(slaves, baseline=None):
                      'between the master and the first port with forwarded errors.')
     elif lost:
         result['verdict'] = 'lost-link'
+    elif dropouts:
+        result['verdict'] = 'dropout'
     if 'fwd' not in kinds_seen and 'invalid' not in kinds_seen and 'rx' not in kinds_seen \
             and 'crc' in kinds_seen and findings:
         notes.append('Only master-shown counts were given. If the master shows first-'
@@ -794,16 +884,29 @@ def localise(slaves, baseline=None):
     if cleared:
         notes.append('Lower than in the baseline, so cleared in between; the new value '
                      'was used as is: %s.' % '; '.join(cleared))
+    if unread:
+        notes.append('Not read in the baseline, so the whole count was used, not the '
+                     'rise: %s.' % '; '.join(unread))
     if result['verdict'] != 'clean' and base is None:
         notes.append('One reading cannot tell a live fault from old counts: a few '
                      'errors at power-up, or when a neighbour is switched off, are '
                      'normal. Clear the counters, run the machine, read again, and '
                      'pass the earlier reading as --baseline.')
     if result['verdict'] == 'clean':
-        notes.append('No errors in the data given. Under TwinCAT the raw registers '
-                     'read 0 by default because the master collects and clears them: '
-                     'use the counts it shows (references/masters/twincat.md). A lost '
-                     'link counter of 0 can also mean the slave does not have one.')
+        text = 'No errors in the data given.'
+        if kinds_seen & {'invalid', 'rx', 'fwd'}:
+            text += (' Under TwinCAT, with Log CRC Counters on, the documentation says '
+                     'the master collects and clears the frame error registers: use '
+                     'the counts it shows (references/masters/twincat.md).')
+        if 'lost' in kinds_seen:
+            text += ' A lost link counter of 0 can also mean the slave does not have one.'
+        notes.append(text)
+        if 'lost' not in kinds_seen and not has_np:
+            notes.append('A link that drops cleanly (a connector pulled, a device '
+                         'without power) leaves no frame error, so the CRC counts can '
+                         'be 0 after real dropouts. For dropouts, give the lost-link '
+                         'counters (0x0310, 0x0312) or TwinCAT\'s not-present counts '
+                         '(the Changes column), read before anything is cleared.')
     return result
 
 
@@ -884,8 +987,8 @@ def print_localised(r):
         ff = r['forwarded_first']
         print('\nNO LOCATION: forwarded errors only, first at slave %s port %s.'
               % (ff['slave'], ff['letter']))
-    elif r['verdict'] == 'lost-link':
-        print('\nNo frame errors. Lost-link events only (below).')
+    elif r['verdict'] in ('lost-link', 'dropout'):
+        print('\nNo frame errors. Links lost or slaves missing only (below).')
     else:
         print('\nNo errors found.')
     if r['also']:
@@ -898,7 +1001,22 @@ def print_localised(r):
             print(_wrap('- %s: %d' % (a['segment'], a['counters']['lost']), indent='  '))
         print(_wrap('A loose connector, a damaged cable, or the device at the other '
                     'end losing power. If it rises when a drive or conveyor starts, '
-                    'suspect cable movement or interference.'))
+                    'suspect cable movement or interference. Often only one end of a '
+                    'connection counts it; that still names the connection.'))
+    if r['dropouts']:
+        print('\nWent missing together (not-present count, rise since the baseline):')
+        for d in r['dropouts']:
+            text = '- %s: %d time%s, with the %d slave%s behind it' % (
+                d['segment'], d['count'], '' if d['count'] == 1 else 's',
+                d['behind'], '' if d['behind'] == 1 else 's')
+            if d.get('count_note'):
+                text += ' (%s)' % d['count_note']
+            print(_wrap(text, indent='  '))
+            if d.get('reason'):
+                print(_wrap(d['reason'], indent='    '))
+        print(_wrap('Every slave behind a break goes missing with it, so the break is '
+                    'at the connection into the first one: its connector and cable, or '
+                    'the supply of that slave.'))
     for n in r['notes']:
         print()
         print(_wrap('Note: ' + n))

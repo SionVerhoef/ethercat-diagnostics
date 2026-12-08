@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Show how a TwinCAT project stores the EtherCAT topology (field test, step 8).
+"""Show how a TwinCAT project stores the EtherCAT topology (field test, step 7).
 
     py -3 evals\\field-test\\xti_ports.py <project folder>
 
 Reads every .tsproj and .xti below the folder and prints, per <Box>: the file, the nesting
-depth, the Box Id, the box name and the attributes of its <EtherCAT> element whose name
-contains "Port" or "BoxInfo". Of all other attributes it prints the names only, never the
-values. It reads only and writes nothing.
+depth, the Box Id, whether it is disabled, the box name and the attributes of its <EtherCAT>
+element whose name starts with "Port" or contains "BoxInfo", with PortPhys decoded per port.
+Of all other attributes it prints the names only, never the values. It reads only and writes
+nothing.
 
 File and box names are printed as they are: replace any that identify a customer, site or
 machine before the output goes into the results.
@@ -17,6 +18,19 @@ import sys
 
 TOKEN = re.compile(r'<Box\b([^>]*?)(/?)>|</Box>|<Name>([^<]*)</Name>|<EtherCAT\b([^>]*)>')
 ATTR = re.compile(r'([\w:.-]+)\s*=\s*"([^"]*)"')
+SHOWN = re.compile(r'^Port|BoxInfo')
+PHYS = {0: 'none', 1: 'Ethernet', 3: 'E-bus'}
+
+
+def port_phys(text):
+    """PortPhys: one hex digit per port, port A lowest."""
+    t = text.strip().lower()
+    try:
+        v = int(t[2:], 16) if t.startswith(('#x', '0x')) else int(t)
+    except ValueError:
+        return '?'
+    return ' '.join('%s=%s' % (letter, PHYS.get(v >> (4 * i) & 0xF, 'type %d' % (v >> (4 * i) & 0xF)))
+                    for i, letter in enumerate('ABCD'))
 
 
 def read(path):
@@ -55,11 +69,13 @@ def main(folder):
             for box in list(boxes(read(os.path.join(root, fn)))):
                 found += 1
                 ecat = box['ecat'] or []
-                shown = ['%s="%s"' % (k, v) for k, v in ecat if re.search('port|boxinfo', k, re.I)]
-                other = [k for k, _v in ecat if not re.search('port|boxinfo', k, re.I)]
-                print('%s | depth %d | Box Id=%s%s | %s' % (
+                shown = ['%s="%s"' % (k, v) + (' (%s)' % port_phys(v) if k == 'PortPhys' else '')
+                         for k, v in ecat if SHOWN.search(k)]
+                other = [k for k, _v in ecat if not SHOWN.search(k)]
+                print('%s | depth %d | Box Id=%s%s%s | %s' % (
                     fn, box['depth'], box['box'].get('Id', '?'),
                     ' File="%s"' % box['box']['File'] if 'File' in box['box'] else '',
+                    ' Disabled="%s"' % box['box']['Disabled'] if 'Disabled' in box['box'] else '',
                     box['name'] if box['name'] is not None else '(no name here)'))
                 print('    port attributes: %s' % (' '.join(shown) or 'none'))
                 print('    other EtherCAT attributes (names only): %s'

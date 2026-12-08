@@ -89,10 +89,12 @@ python3 scripts/ecdiag.py localise counters.csv --baseline before.csv
 
 **Not verified**
 
-- **No real network.** Nothing here has been run against a real fault. The localiser is
-  tested on constructed counter sets only.
-- **No TwinCAT installation.** `references/masters/twincat.md` comes from documentation.
-  Open points are marked there, such as what exactly the Online view's CRC column counts.
+- **One test bench, one kind of fault.** The localiser named the right connection from
+  real counts after cable pulls on a TwinCAT bench (lost-link registers). Locating a frame
+  error (CRC, invalid frame, RX error) is tested on constructed counter sets only.
+- **TwinCAT partly.** `references/masters/twincat.md` was checked on one bench with
+  TwinCAT 3.1 build 4024.55; the points still from documentation, such as the port order
+  of the Online view's CRC column, are marked there.
 - **No measured effect on an assistant yet.** The eval questions are scored by hand and no
   run has been recorded.
 
