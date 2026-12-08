@@ -26,8 +26,19 @@ be trusted.
 
 A little over an hour in all; steps 0 to 6 take about 45 minutes. **If time runs short, do
 steps 0 to 6 and stop**: they hold the fault test and points 1, 2, 5 and 6, which decide
-whether `localise` can be trusted. Steps 7 to 9 need no running network and can be done
-later, also on another PC with the same project.
+whether `localise` can be trusted.
+
+**A PC without a bus** can still do steps 7 to 9: they need only XAE and the project.
+Steps 7 and 9 can even start from files on disk: the project folder for step 7, the
+installed `Tc2_EtherCAT` library for step 9.
+
+**What the induced fault tests.** Pulling a cable cleanly is a *link loss*, not a frame
+error. A first sitting showed that it leaves the CRC column and the frame error registers at
+0; what it raises is the lost-link register on the far side of the cable and the
+*not present* change counter of every slave behind it. So steps 3 to 6 test what TwinCAT
+and `localise` make of a link loss. They cannot settle the CRC column's port order: that
+needs a real frame error (see *Optional: a real bad contact* at the end). Never damage a
+cable to get one.
 
 ## Rules
 
@@ -75,8 +86,12 @@ Names used below, with a bench as described:
 1. Open the bench project in XAE, activate it and let the network reach OP.
 2. Copy `results-template.md` to `research/field-test-results.md`.
 3. Fill in the header: date, the commit of this repository (`git rev-parse --short HEAD`),
-   the TwinCAT build (*Help > About*), and the list of slaves in the order of the I/O tree,
-   with product names only.
+   the TwinCAT build, and the list of slaves in the order of the I/O tree, with product
+   names only. The build is in the toolbar (`Build 4024.55 (Loaded)`) and on the TwinCAT
+   lines of *Help > About* (e.g. "XAE EventLogger - 4024.55.0.0"); the line "TwinCAT XAE
+   Base" with version 3.1.0.0 is not the build.
+4. A box that is not an EtherCAT slave, such as the EK1200 E-bus supply of an embedded PC,
+   has no EtherCAT tab and no row in the Online tab. List it, marked as not a slave.
 
 ### 1. Previous Port (point 6, 5 min)
 
@@ -87,21 +102,26 @@ Record, per slave: the text of the field exactly as shown, and whether the field
 out or can be changed. Do not change it. For U, also write down which physical socket the
 test cable is in (the label printed on the device, for example `X2 OUT`).
 
+**Read the letter; do not assume C.** The field reads like `Junction 1 (EK1122) - B 'X2'`.
+On an EK1100 the second network socket is port C, but on an EK1122 the socket X2 is port B
+and X1 is port D.
+
 Then open the EtherCAT device (the master) > **EtherCAT** tab > **Topology**. Record in one
 or two sentences what the dialog shows: is the port letter of each connection visible there?
 
 Why it matters: the `prev` and `prev_port` columns of the `localise` CSV are filled from this
-field. The branched example in `references/hardware-counters.md` assumes the second coupler
-hangs on port C of the first; write down the letter your system shows.
+field.
 
 ### 2. The Online tab at rest (point 1, 6 min)
 
 1. EtherCAT device > **EtherCAT** tab > **Advanced Settings** > **State Machine** >
    **Master Settings**. Record the name and the tick state of every option under run-time
    behaviour (expected: *Log CRC Counters* ticked). Change nothing yet.
-2. In the same dialog, under **Diagnosis** > **Online View**: tick the registers `0130`,
-   `0134`, `0300`, `0302`, `0304`, `0306`, `0308`, `030A`, `030C`, `0310`, `0312` (add an
-   address by hand if it is not in the list) and **Show Change Counters**. Close with OK.
+2. In the same dialog, under **Diagnosis** > **Online View**: tick **Show Change Counters
+   (State Changes / Not Present)** and the registers `0130`, `0134`, `0300`, `0302`,
+   `0308`, `030C`, `0310`, `0312` (add an address by hand if it is not in the list). The
+   Online tab showed at most eight register columns in the first sitting; for slaves with
+   ports C or D, read a second batch later with `0304`, `0306`, `030A`. Close with OK.
    Record whether XAE asks you to activate the configuration for this.
 3. Open the EtherCAT device's **Online** tab. Record every column header, left to right, and
    every button and counter below the list, by name.
@@ -115,7 +135,11 @@ hangs on port C of the first; write down the letter your system shows.
 What to look at: how many numbers a CRC cell holds, how they are separated, and whether that
 number matches the count of ports that have a link in item 6. If R0 is not all zero after a
 minute, the bench has a fault of its own: record it and carry on, the baseline takes care
-of it.
+of it. `---` in a register column means the slave did not answer for that register, not 0.
+
+For U and D, also open the slave's **Advanced Settings** > **ESC Access** > **Memory** and
+read from address 0. If the table is all zeros, check its *Working Counter* field: 0 means
+the read failed and the zeros mean nothing.
 
 ### 3. The induced fault, default settings (points 1 and 2, 8 min)
 
@@ -126,24 +150,24 @@ of it.
 
 Do not clear anything afterwards.
 
-What this answers:
+What to expect: the CRC column stays at 0 (a clean pull is a link loss); D's `0310` column
+counts the pulls at port A; U's may not count at all (the EK1122 did not); the second number
+of the `Changes` column rises by five on D and on every slave behind it, and nowhere else.
+Record what you see, including any difference from this.
 
-- **Port order.** D's only disturbed port is its IN port, A. U's only disturbed port is the
-  one named in D's *Previous Port* (step 1). The position of the non-zero number in D's and
-  U's CRC cell is therefore the position of that port. Write the order you conclude, or
-  "could not be decided" with the reason.
-- **What the column counts.** Slaves behind D see damaged frames only second-hand. If their
-  CRC cells stayed at zero, the column leaves forwarded errors out. Step 6 completes this.
-- **Raw registers under TwinCAT.** The `0300` and following columns next to a non-zero CRC
-  cell: zero, or not?
+If a CRC cell does show a count after all, it answers the port order: D's only disturbed
+port is A, U's is the one named in D's *Previous Port*. Write the order you conclude, or
+"could not be decided" with the reason.
 
 ### 4. Does `localise` name the test cable? (5 min)
 
 Write R0 and R1 as two CSV files next to the results, `before.csv` and `after.csv`, in the
 format of `references/hardware-counters.md`. One row per slave in the order of the Online
 tab, `prev` and `prev_port` from step 1, the CRC counts in `A_crc` to `D_crc` using the port
-order from step 3. If the order could not be decided, assume the numbers stand in the order
-A, B, C, D and say so in the results. Leave a cell empty for a port the cell does not show.
+order from step 3. If the order could not be decided, put the numbers on the open ports in
+letter order and say so in the results. Leave a cell empty for a port the cell does not
+show. Add `A_lost` and `B_lost` from the `0310` column (low byte A, high byte B) and
+`not_present`, the second number of the `Changes` column.
 
 The shape, with made-up counts (your port letters may differ):
 
@@ -162,17 +186,24 @@ Then, from the root of this repository:
 py -3 scripts\ecdiag.py localise after.csv --baseline before.csv
 ```
 
-Record both files and the complete output. `CONFIRMED` if the *FAULT LOCATION* line names
-the connection between U and D and nothing else; otherwise `DIFFERENT`.
+Record both files and the complete output. `CONFIRMED` if the tool names the connection
+between U and D and nothing else, in the *FAULT LOCATION* line, the *Lost link* section or
+the *Went missing together* section; otherwise `DIFFERENT`. With a clean pull, expect no
+*FAULT LOCATION* line: that needs a frame error.
 
 ### 5. Where the AL status code shows (point 5, 6 min)
 
-1. Open the logger: the **Error List** and the **Output** window (*View* menu; in the Output
-   window choose the TwinCAT source). Clear both.
+Expect **no** AL status code from a link loss: the first sitting found none anywhere. What
+it shows instead is recorded below.
+
+1. Open the **Output** window (*View* menu) and choose the TwinCAT source; clear it. Read
+   the Output window, not the **Error List**: the Error List hides the messages that report
+   the slaves coming back.
 2. Pull the test cable out at D and leave it out for ten seconds. While it is out, record
-   from the EtherCAT device's Online tab: the *State* column and the `0130` and `0134`
-   columns of U, of D and of one output terminal behind D. In the I/O tree, record the
-   online value of **InfoData > State** of D.
+   from the EtherCAT device's Online tab: the *State* column (expected: `LNK_MIS` with a port
+   letter on U, `NO_COMM` on D and behind it) and the `0130` and `0134` columns of U, of D
+   and of one output terminal behind D. In the I/O tree, record the online value of
+   **InfoData > State** of D.
 3. Push the cable back in. Watch the Online tab while the slaves come back.
 4. Record, once everything is in OP again:
    - every line the logger showed, in order, with box names replaced where needed and
@@ -211,7 +242,7 @@ If no AL status code appeared anywhere, that is the result: say what was shown i
 6. `py -3 scripts\ecdiag.py localise raw-after.csv --baseline raw-before.csv`. Record both
    files and the complete output, with the same verdict as in step 4.
 7. Click the clear button for the CRC counts once more. Record whether the register columns
-   go back to zero.
+   go back to zero, the `0310` and `0312` columns included.
 8. Tick **Log CRC Counters** again, activate if needed, and check that the network is in OP.
    Record that the setting is back.
 
@@ -283,3 +314,13 @@ stay as it was.
 2. Fill every field of the results file, `NOT RUN` with its reason included.
 3. Add what was wrong or unclear in this brief: menu names, steps that did not work.
 4. Read the file once more for identities (Rules), then hand it back.
+
+## Optional: a real bad contact
+
+Only for a bench or machine that **already has** an intermittent frame error, such as a
+connector that makes poor contact. Never damage a cable or connector to create one.
+
+With such a fault, the CRC column counts. Repeat steps 3, 4 and 6 with that fault instead of
+a cable pull, and record which value in which CRC cell rises. That settles the port order of
+a cell with several values, what the CRC column adds up, and whether TwinCAT clears the
+frame error registers with *Log CRC Counters* on.
