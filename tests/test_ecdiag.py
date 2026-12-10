@@ -578,6 +578,18 @@ class Topology(CsvCase):
         t = ecdiag.read_topology(folder, device='Device 2 (EtherCAT)')
         self.assertEqual(t['device'], 'Device 2 (EtherCAT)')
 
+    def test_placeholder_name_is_the_file_name(self):
+        # TwinCAT 4026 stores __FILENAME__ as the name of a device kept in its own .xti.
+        folder = self.project({'_Config/IO/Device 1 (EtherCAT).xti':
+                               (device_xti(name='__FILENAME__'), 'utf-8'),
+                               '_Config/IO/Device 2 (EtherCAT).xti':
+                               (device_xti(name=''), 'utf-8')})
+        t = ecdiag.read_topology(folder, device='Device 1 (EtherCAT)')
+        self.assertEqual(t['device'], 'Device 1 (EtherCAT)')
+        out = run('twincat', 'topology', folder, '--device', 'Device 2 (EtherCAT)')[1]
+        self.assertIn('topology of Device 2 (EtherCAT):', out)
+        self.assertNotIn('__FILENAME__', out)
+
     def test_namespace_and_non_ascii_name(self):
         text = device_xti(BENCH_BOXES.replace('Drive 4', 'Antrieb ü')).replace(
             '<TcSmItem>', '<TcSmItem xmlns="urn:example">')

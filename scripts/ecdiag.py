@@ -1162,8 +1162,12 @@ def _ethercat_devices(path):
             boxes = list(dev.iter('Box'))
             if any(_own(b, 'EtherCAT') is not None for b in boxes):
                 name = _own(dev, 'Name')
-                found.append(((name.text or '').strip() if name is not None
-                              else os.path.basename(fn), boxes))
+                name = (name.text or '').strip() if name is not None else ''
+                if name in ('', '__FILENAME__'):
+                    # A device kept in its own .xti stores this placeholder: the
+                    # device's name is the file's name.
+                    name = os.path.splitext(os.path.basename(fn))[0]
+                found.append((name, boxes))
     return found
 
 
