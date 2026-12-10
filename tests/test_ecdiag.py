@@ -384,6 +384,111 @@ class LinkLoss(CsvCase):
             self.localise('slave,not_present\n1,0/1\n')
 
 
+# Synthetic, shaped like a production field test: a junction whose port D lost its link
+# (slaves 3-4 gone), a drive line broken behind drive B (8-9 gone), and drive K with a
+# link but no communication towards drive L.
+PLANT = ('slave,name,prev,prev_port,not_present,tc_state\n'
+         '1,Term 1,master,,1,0x0008\n'
+         '2,Junction 1,1,B,1,0x8408\n'
+         '3,Row 1,2,D,2,0x0101\n'
+         '4,Row 2,3,B,2,0x0101\n'
+         '5,Junction 2,2,B,1,0x0008\n'
+         '6,Drive A,5,D,1,0x0061\n'
+         '7,Drive B,6,B,1,0x2461\n'
+         '8,Drive C,7,B,2,0x0101\n'
+         '9,Drive D,8,B,2,0x0101\n'
+         '10,Drive K,5,B,1,0x2208\n'
+         '11,Drive L,10,B,1,0x0101\n')
+
+
+def without_state(text):
+    return '\n'.join(','.join(row.split(',')[:5]) for row in text.splitlines()) + '\n'
+
+
+class TcState(CsvCase):
+    def test_link_down_names_the_connection(self):
+        r = self.localise(PLANT)
+        self.assertEqual(r['verdict'], 'missing')
+        got = [(m['slave'], m['missing'], m['cause']) for m in r['missing']]
+        self.assertEqual(got, [('3', 2, 'link-down'), ('8', 2, 'link-down'),
+                               ('11', 1, 'no-communication')])
+        self.assertEqual(r['missing'][0]['segment'],
+                         'between slave 2 (Junction 1) port D and slave 3 (Row 1) port A')
+        self.assertIn('not take part in EtherCAT', ecdiag.TC_LINK_TEXT[ecdiag.TC_NO_COMM])
+        self.assertEqual(r['links'], [])           # every link flag explains a group
+
+    def test_not_in_op_is_listed(self):
+        r = self.localise(PLANT)
+        self.assertEqual([(a['slave'], a['state']) for a in r['not_op']],
+                         [('6', 'INIT'), ('7', 'INIT')])
+        self.assertTrue(any('identity mismatch' in f for f in r['not_op'][0]['flags']))
+
+    def test_unexpected_link_on_the_last_slave(self):
+        # Something is plugged into drive K's port B that the configuration lacks.
+        r = self.localise('slave,name,tc_state\n1,Drive J,0x0008\n2,Drive K,0x2A08\n')
+        self.assertEqual(r['verdict'], 'link')
+        (a,) = r['links']
+        self.assertEqual((a['slave'], a['port']), ('2', 'B'))
+        self.assertIn('nothing configured there', a['segment'])
+        self.assertTrue(any('does not know' in f for f in a['flags']))
+
+    def test_unconfirmed_without_the_upstream_state(self):
+        r = self.localise('slave,tc_state\n1,\n2,0x0101\n3,0x0101\n')
+        self.assertEqual((r['missing'][0]['slave'], r['missing'][0]['cause']),
+                         ('2', 'unconfirmed'))
+        r = self.localise('slave,tc_state\n1,0x0101\n2,0x0101\n')
+        self.assertEqual(r['missing'][0]['cause'], 'first')
+
+    def test_only_not_op(self):
+        r = self.localise('slave,tc_state\n1,0x0008\n2,0x0042\n')
+        self.assertEqual(r['verdict'], 'not-op')
+        self.assertEqual(r['not_op'][0]['state'], 'PREOP')
+        self.assertEqual(self.localise('slave,tc_state\n1,8\n2,0x0008\n')['verdict'], 'clean')
+
+    def test_link_that_stays_down_is_not_clean_without_state(self):
+        # Two identical readings: no rise, yet slaves are gone. Must not say clean.
+        text = without_state(PLANT)
+        for r in (self.localise(text, text), self.localise(text)):
+            self.assertEqual(r['verdict'], 'dropout')
+            self.assertEqual([d['slave'] for d in r['since_start']], ['3', '8'])
+        code, out, _ = run('localise', self.csv(text), '--baseline', self.csv(text, 'b.csv'))
+        self.assertEqual(code, 1)
+        self.assertNotIn('No errors found', out)
+        self.assertIn('before the first reading', out)
+
+    def test_still_missing_is_marked(self):
+        self.assertTrue(all(d['still_missing'] for d in self.localise(PLANT)['since_start']))
+
+    def test_values(self):
+        self.assertEqual(ecdiag.read_counters(self.csv('slave,tc_state\n1,257\n2,16#0101\n'))
+                         [1]['tc_state'], 0x0101)
+        for bad in ('0101', '2A08', '0x10000', 'x'):
+            with self.assertRaises(ecdiag.InputError, msg=bad):
+                self.localise('slave,tc_state\n1,%s\n' % bad)
+
+    def test_text_report(self):
+        code, out, _ = run('localise', self.csv(PLANT))
+        self.assertEqual(code, 1)
+        self.assertIn('SLAVES MISSING NOW: between slave 2 (Junction 1) port D', out)
+        self.assertIn('2 slaves missing, slave 3 to 4', ' '.join(out.split()))
+        self.assertIn('1 slave missing, slave 11', ' '.join(out.split()))
+        out.encode('ascii')
+
+    def test_words_seen_live(self):
+        cases = {0x2A08: ('OP', ['B'], ('no communication', 'expects none')),
+                 0x2208: ('OP', ['B'], ('no communication',)),
+                 0x8408: ('OP', ['D'], ('link missing',)),
+                 0x2461: ('INIT', ['B'], ('identity', 'initialisation', 'link missing')),
+                 0x0042: ('PREOP', [], ('initialisation',)),
+                 0x2202: ('PREOP', ['B'], ('no communication',))}
+        for word, (state, ports, words) in cases.items():
+            d = ecdiag.decode_tc_state(word)
+            self.assertEqual((d['state'], d['ports']), (state, ports), hex(word))
+            for w in words:
+                self.assertTrue(any(w in f for f in d['flags']), (hex(word), w))
+        self.assertEqual(len(ecdiag.decode_tc_devstate(0x0300)['flags']), 2)
+
+
 def box(bid, name, info, inner='', disabled=False, phys='#x33'):
     return ('<Box Id="%d"%s><Name>%s</Name><EtherCAT PortABoxInfo="%s" PortPhys="%s"/>%s</Box>'
             % (bid, ' Disabled="true"' if disabled else '', name, info, phys, inner))
