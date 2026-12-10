@@ -140,6 +140,31 @@ class SdoAbort(unittest.TestCase):
             self.assertIn(code >> 24, (0x05, 0x06, 0x08))
 
 
+class Emergency(unittest.TestCase):
+    def test_class_and_register(self):
+        d = ecdiag.decode_emcy(0x8188, 0x11)
+        self.assertEqual(d['meaning'], 'Class: communication (CiA 301)')
+        self.assertEqual(d['flags'], ['generic error', 'communication error'])
+        self.assertTrue(any('vendor' in n for n in d['notes']))
+        self.assertIn('device specific', ecdiag.decode_emcy(0xFF00)['meaning'])
+        self.assertIn('current, device output side', ecdiag.decode_emcy(0x2310)['meaning'])
+
+    def test_undefined_range_is_unknown(self):
+        for code in (0x1100, 0xA000, 0xF100):
+            self.assertFalse(ecdiag.decode_emcy(code)['known'], hex(code))
+        self.assertIn('reserved', ecdiag.decode_emcy(0x1000, 0x40)['flags'][0])
+
+    def test_command_line(self):
+        self.assertEqual(run('emcy', '0x8188', '0x11')[0], 0)
+        self.assertEqual(run('emcy', '0xA000')[0], 1)
+        code, _, err = run('emcy', '8188', '11')       # as the TwinCAT logger writes it
+        self.assertEqual(code, 2)
+        self.assertIn('0x8188', err)
+        self.assertEqual(run('emcy', '0x10000')[0], 2)
+        self.assertEqual(run('emcy', '0x8188', '0x100')[0], 2)
+        self.assertEqual(json.loads(run('emcy', '0x2310', '--json')[1])['hex'], '0x2310')
+
+
 class TwinCat(unittest.TestCase):
     def test_healthy_slave(self):
         d = ecdiag.decode_tc_state(0x0008)

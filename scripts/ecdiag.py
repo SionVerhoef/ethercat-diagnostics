@@ -436,6 +436,65 @@ def decode_sdo(code):
     return out
 
 
+# --- CoE emergency: error code class and error register ----------------------------
+#
+# The classes of the 16-bit emergency error code and the bits of the error register
+# (object 0x1001) are CANopen's (CiA 301), as CANopenNode's CO_Emergency.h (Apache-2.0)
+# lists them; restated, not copied. A class says what kind of fault; what one code
+# within it means is defined by a device profile (drives: CiA 402) or the vendor.
+
+EMCY_CLASSES = {
+    0x0000: 'no error, or error reset',
+    0x1000: 'generic error',
+    0x2000: 'current', 0x2100: 'current, device input side',
+    0x2200: 'current inside the device', 0x2300: 'current, device output side',
+    0x3000: 'voltage', 0x3100: 'mains voltage', 0x3200: 'voltage inside the device',
+    0x3300: 'output voltage',
+    0x4000: 'temperature', 0x4100: 'ambient temperature', 0x4200: 'device temperature',
+    0x5000: 'device hardware',
+    0x6000: 'device software', 0x6100: 'internal software', 0x6200: 'user software',
+    0x6300: 'data set',
+    0x7000: 'additional modules',
+    0x8000: 'monitoring', 0x8100: 'communication', 0x8200: 'protocol error',
+    0x9000: 'external error',
+    0xF000: 'additional functions',
+    0xFF00: 'device specific',
+}
+EMCY_REGISTER = [
+    (0x01, 'generic error'), (0x02, 'current'), (0x04, 'voltage'), (0x08, 'temperature'),
+    (0x10, 'communication error'), (0x20, 'device profile specific'),
+    (0x40, 'reserved bit set: it should always be 0'), (0x80, 'manufacturer specific'),
+]
+
+
+def decode_emcy(code, register=None):
+    if not 0 <= code <= 0xFFFF:
+        raise ValueError('an emergency error code is 16 bits')
+    if register is not None and not 0 <= register <= 0xFF:
+        raise ValueError('the error register is 8 bits')
+    out = {'register': 'CoE emergency error code', 'value': code, 'hex': '0x%04X' % code,
+           'notes': []}
+    cls = EMCY_CLASSES.get(code & 0xFF00)
+    out['known'] = cls is not None
+    out['meaning'] = ('Class: %s (CiA 301)' % cls if cls else
+                      'not in the CiA 301 class table (0x%02Xxx): see the device manual'
+                      % (code >> 8))
+    if cls and code & 0xFF:
+        out['notes'].append('The class is generic. What 0x%04X itself means is defined by '
+                            'the device profile (drives: CiA 402) or the vendor: look it up '
+                            'in the device manual, and do not borrow the meaning of a '
+                            'neighbouring code.' % code)
+    if register is not None:
+        out['error_register'] = '0x%02X' % register
+        out['flags'] = [t for b, t in EMCY_REGISTER if register & b]
+        out['healthy'] = register == 0
+        if register == 0:
+            out['notes'].append('Error register 0: no error flagged.')
+    out['notes'].append('The five manufacturer bytes that follow are not decoded here: '
+                        'their layout is the vendor\'s.')
+    return out
+
+
 # --- TwinCAT: per-slave State word and master DevState -----------------------------
 
 TC_SLAVE_FLAGS = [
@@ -1302,6 +1361,8 @@ def print_decoded(d):
             print('  Warning bit: SET')
     if 'meaning' in d:
         print('  Meaning: %s' % d['meaning'])
+    if 'error_register' in d:
+        print('  Error register (0x1001): %s' % d['error_register'])
     if 'raised' in d:
         print('  Raised:  %s' % d['raised'])
         print('  Kind:    %s' % d['kind'])
@@ -1478,6 +1539,11 @@ def main(argv=None):
                     help='topology: a box, by name, that is not an EtherCAT slave (no row '
                     'in the Online tab). EK1200 boxes are recognised without it')
     tc.add_argument('--json', action='store_true')
+    em = sub.add_parser('emcy', help='CoE emergency: error code class, error register '
+                        'bits (CiA 301)')
+    em.add_argument('code', help='the error code, hex: 0x8188')
+    em.add_argument('error_register', nargs='?', help='the error register, hex: 0x11')
+    em.add_argument('--json', action='store_true')
     lo = sub.add_parser('localise', aliases=['localize'],
                         help='fault location from per-port error counters (CSV)')
     lo.add_argument('counters')
@@ -1497,6 +1563,26 @@ def main(argv=None):
             else:
                 print_localised(r)
             return 0 if r['verdict'] == 'clean' else 1
+        if args.cmd == 'emcy':
+            vals = []
+            for text in (args.code, args.error_register):
+                if text is None:
+                    vals.append(None)
+                    continue
+                if text.strip().isdigit() and text.strip() != '0':
+                    raise InputError('%s: write emergency values in hex, 0x%s: TwinCAT\'s '
+                                     'logger shows them in hex without the 0x'
+                                     % (text, text.strip()))
+                vals.append(parse_value(text))
+            try:
+                d = decode_emcy(*vals)
+            except ValueError as e:
+                raise InputError(str(e))
+            if args.json:
+                print(json.dumps(d, indent=2))
+            else:
+                print_decoded(d)
+            return 0 if d['known'] else 1
         if args.cmd == 'twincat' and args.word == 'topology':
             if len(args.values) != 1:
                 raise InputError('topology takes one project folder (or one .xti/.tsproj)')
