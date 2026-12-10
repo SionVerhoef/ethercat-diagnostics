@@ -150,9 +150,24 @@ class Emergency(unittest.TestCase):
         self.assertIn('current, device output side', ecdiag.decode_emcy(0x2310)['meaning'])
 
     def test_undefined_range_is_unknown(self):
-        for code in (0x1100, 0xA000, 0xF100):
+        for code in (0xA000, 0xE123, 0xF100):
             self.assertFalse(ecdiag.decode_emcy(code)['known'], hex(code))
         self.assertIn('reserved', ecdiag.decode_emcy(0x1000, 0x40)['flags'][0])
+
+    def test_profile_sub_class_keeps_the_main_class(self):
+        # CiA 402 puts its following error (0x8611) under monitoring.
+        d = ecdiag.decode_emcy(0x8611)
+        self.assertTrue(d['known'])
+        self.assertIn('monitoring', d['meaning'])
+        self.assertIn('0x86xx', d['meaning'])
+
+    def test_register_zero_is_not_called_healthy(self):
+        out = run('emcy', '0x8188', '0x00')[1]
+        self.assertNotIn('Healthy', out)
+        self.assertIn('communication', out)
+        self.assertEqual(run('emcy', '16#FF00', '00')[0], 0)
+        self.assertEqual(run('emcy', '0x0000', '0')[0], 0)
+        self.assertEqual(run('emcy', '8_188')[0], 2)
 
     def test_command_line(self):
         self.assertEqual(run('emcy', '0x8188', '0x11')[0], 0)
@@ -483,6 +498,79 @@ class TcState(CsvCase):
 
     def test_still_missing_is_marked(self):
         self.assertTrue(all(d['still_missing'] for d in self.localise(PLANT)['since_start']))
+        self.assertIsNone(self.localise(without_state(PLANT))['since_start'][0]['still_missing'])
+        # Since-start top (slave 3) is not the missing-now top (slave 2): still per slave.
+        r = self.localise('slave,not_present,tc_state\n1,1,0x2408\n2,1,0x0101\n'
+                          '3,2,0x0101\n4,2,0x0101\n')
+        self.assertEqual([(d['slave'], d['still_missing']) for d in r['since_start']],
+                         [('3', True)])
+
+    # --- inputs that are less tidy than PLANT -------------------------------------
+
+    def test_blank_state_inside_a_group_is_not_a_second_break(self):
+        r = self.localise('slave,tc_state\n1,0x2408\n2,0x0101\n3,\n4,0x0101\n')
+        self.assertEqual([(m['slave'], m['missing']) for m in r['missing']], [('2', 2)])
+
+    def test_two_ports_two_flags_is_ambiguous(self):
+        # Junction with B and D flagged, link missing and no communication: which is which?
+        text = ('slave,prev,prev_port,tc_state\n1,master,,0xA608\n2,1,B,0x0101\n'
+                '3,1,D,0x0008\n')
+        r = self.localise(text)
+        self.assertEqual(r['missing'][0]['cause'], 'ambiguous')
+        self.assertFalse(r['missing'][0]['certain'])
+        self.assertEqual([a['port'] for a in r['links']], ['B, D'])
+
+    def test_flag_on_another_port_is_unconfirmed(self):
+        r = self.localise('slave,prev,prev_port,tc_state\n1,master,,0x8408\n2,1,B,0x0101\n')
+        self.assertEqual(r['missing'][0]['cause'], 'unconfirmed')
+        self.assertIn('at slave 1 port D (nothing configured there', r['links'][0]['segment'])
+
+    def test_assumed_line_reports_the_flag_once(self):
+        r = self.localise('slave,tc_state\n1,0x2408\n2,0x0101\n3,0x0101\n')
+        (m,) = r['missing']
+        self.assertEqual(m['cause'], 'link-down')
+        self.assertIn('assumed, not checked', m['reason'])
+        self.assertNotIn('that port', m['reason'])
+        self.assertEqual(r['links'], [])
+        r = self.localise('slave,tc_state\n1,0x2208\n2,0x0008\n')
+        self.assertIn('prev_port not given', r['links'][0]['segment'])
+        self.assertNotIn('nothing configured', r['links'][0]['segment'])
+
+    def test_flag_without_a_port(self):
+        r = self.localise('slave,prev,prev_port,tc_state\n1,master,,0x0408\n2,1,B,0x0101\n')
+        self.assertIn('names no port', r['missing'][0]['reason'])
+        self.assertNotIn('flags no link problem', r['missing'][0]['reason'])
+
+    def test_present_slave_behind_a_break_is_a_doubt(self):
+        r = self.localise('slave,prev,prev_port,tc_state\n1,master,,0x2408\n2,1,B,0x0101\n'
+                          '3,2,B,0x0008\n')
+        m = r['missing'][0]
+        self.assertFalse(m['certain'])
+        self.assertIn('slave 3', m['reason'])
+
+    def test_missing_now_outranks_old_frame_errors(self):
+        text = ('slave,A_crc,tc_state\n1,0,0x0008\n2,0,0x0008\n3,0,0x0008\n4,7,0x2408\n'
+                '5,0,0x0101\n')
+        r = self.localise(text)
+        self.assertEqual(r['verdict'], 'missing')
+        self.assertEqual(r['fault']['slave'], '4')        # still reported
+        out = run('localise', self.csv(text))[1]
+        self.assertLess(out.index('SLAVES MISSING NOW'), out.index('FAULT LOCATION'))
+
+    def test_start_up_value_is_the_first_slaves(self):
+        # A slave reading 0 (added later, or a typo) must not turn everyone into a dropout.
+        r = self.localise('slave,not_present\n1,1\n2,1\n3,1\n4,0\n')
+        self.assertEqual(r['since_start'], [])
+        self.assertTrue(any('lower than the first slave' in n and 'slave 4' in n
+                            for n in r['notes']))
+        self.assertEqual([d['slave'] for d in
+                          self.localise('slave,not_present\n1,0\n2,1\n3,1\n')['since_start']],
+                         ['2'])
+
+    def test_baseline_without_not_present(self):
+        r = self.localise('slave,A_crc,not_present\n1,0,1\n2,0,1\n', 'slave,A_crc\n1,0\n2,0\n')
+        self.assertEqual((r['verdict'], r['dropouts'], r['since_start']), ('clean', [], []))
+        self.assertTrue(any('not in the baseline' in n for n in r['notes']))
 
     def test_values(self):
         self.assertEqual(ecdiag.read_counters(self.csv('slave,tc_state\n1,257\n2,16#0101\n'))
@@ -495,7 +583,7 @@ class TcState(CsvCase):
         code, out, _ = run('localise', self.csv(PLANT))
         self.assertEqual(code, 1)
         self.assertIn('SLAVES MISSING NOW: between slave 2 (Junction 1) port D', out)
-        self.assertIn('2 slaves missing, slave 3 to 4', ' '.join(out.split()))
+        self.assertIn('2 slaves missing, slave 3 and 1 behind it', ' '.join(out.split()))
         self.assertIn('1 slave missing, slave 11', ' '.join(out.split()))
         out.encode('ascii')
 

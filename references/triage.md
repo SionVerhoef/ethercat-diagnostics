@@ -75,8 +75,8 @@ fault moves with the device, it is the device; if it stays at the position, it i
 connection, the supply or the configuration of that position. Swapping only the cable tells
 the cable from the rest. This is the user's action on the machine, never the skill's.
 
-**After a swap, the devices may stay swapped.** Identical devices pass every identity check
-in either order, so the master does not notice, and each configured axis or channel then
+**After a swap, the devices may stay swapped.** Identical devices pass the identity check
+in either order unless the master checks the serial number, so the master does not notice, and each configured axis or channel then
 drives the other device's load. Before the machine runs again, ask for the serial numbers
 (CoE `0x1018:04`) against the ones recorded for each position, or for the devices to be
 put back.
@@ -177,7 +177,8 @@ A slave is identified by vendor ID, product code, revision and serial number.
   when it scanned, or the master's log line. What a master reports as the slave's identity
   may be the configured one (TwinCAT over ADS is): only CoE `0x1018` or a scan reads the
   device.
-- Identical devices in swapped positions pass the check. Only the serial number
+- Identical devices in swapped positions pass the check unless the serial number is
+  checked. Only the serial number
   (`0x1018:04`) tells them apart.
 
 ## 6. Clocks

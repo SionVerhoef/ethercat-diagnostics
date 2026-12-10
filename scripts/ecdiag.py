@@ -5,6 +5,7 @@
     ecdiag.py state 0x14                AL status (0x0130): state, error and warning bits
     ecdiag.py dl 0x5A30                 DL status (0x0110): link, loop, communication per port
     ecdiag.py sdo 0x06090011            CoE SDO abort code
+    ecdiag.py emcy 0x8188 0x11          CoE emergency: code class, error register bits
     ecdiag.py twincat state 0x0101      TwinCAT per-slave 'State' word (InfoData.State)
     ecdiag.py twincat devstate 0x0C01   TwinCAT master 'DevState' word
     ecdiag.py twincat topology <folder> prev/prev_port rows for localise, from the
@@ -14,8 +15,11 @@
     ecdiag.py al --list                 every AL status code this tool explains
 
 Values: 0x001B and 16#001B are hex, digits alone are decimal (27), and a value with a
-letter in it (1B) is hex. The output always repeats the value in hex, so a misread
-shows. Add --json to any command for machine-readable output.
+letter in it (1B) is hex. Two exceptions refuse what could be misread: 'emcy' takes
+no bare decimal digits (TwinCAT's logger prints emergencies in hex without 0x), and
+the tc_state column of localise no bare digits with a leading 0. The output always
+repeats the value in hex, so a misread shows. Add --json to any command for
+machine-readable output.
 
 A code is matched exactly. One that is not in the table is reported as unknown, with
 the range it falls in - never with the meaning of a neighbouring code.
@@ -475,10 +479,18 @@ def decode_emcy(code, register=None):
     out = {'register': 'CoE emergency error code', 'value': code, 'hex': '0x%04X' % code,
            'notes': []}
     cls = EMCY_CLASSES.get(code & 0xFF00)
+    if cls:
+        out['meaning'] = 'Class: %s (CiA 301)' % cls
+    elif 1 <= code >> 12 <= 9:
+        # The first digit is CiA 301's main class; device profiles subdivide inside it
+        # (drives: CiA 402 puts its following error under 0x86xx, monitoring).
+        cls = EMCY_CLASSES[code & 0xF000]
+        out['meaning'] = ('Class: %s (CiA 301); sub-class 0x%02Xxx is defined by a '
+                          'device profile or the vendor' % (cls, code >> 8))
+    else:
+        out['meaning'] = ('not in the CiA 301 class table (0x%02Xxx): see the device '
+                          'manual' % (code >> 8))
     out['known'] = cls is not None
-    out['meaning'] = ('Class: %s (CiA 301)' % cls if cls else
-                      'not in the CiA 301 class table (0x%02Xxx): see the device manual'
-                      % (code >> 8))
     if cls and code & 0xFF:
         out['notes'].append('The class is generic. What 0x%04X itself means is defined by '
                             'the device profile (drives: CiA 402) or the vendor: look it up '
@@ -487,7 +499,6 @@ def decode_emcy(code, register=None):
     if register is not None:
         out['error_register'] = '0x%02X' % register
         out['flags'] = [t for b, t in EMCY_REGISTER if register & b]
-        out['healthy'] = register == 0
         if register == 0:
             out['notes'].append('Error register 0: no error flagged.')
     out['notes'].append('The five manufacturer bytes that follow are not decoded here: '
@@ -638,7 +649,8 @@ def _times(text, what):
 
 
 def _tc_word(text, what):
-    """A TwinCAT State word: 0x.. or 16#.. for hex, digits alone for decimal."""
+    """A TwinCAT State word: 0x.. or 16#.. for hex, digits alone (no leading 0) for
+    decimal. 0101 is refused: people write State words in hex."""
     t = text.strip().lower()
     if not t:
         return None
@@ -844,84 +856,138 @@ def _states(slaves, events):
     def gone(s):
         return s['tc_state'] is not None and bool(s['tc_state'] & TC_NOT_PRESENT)
 
-    def flags(s, port):
-        """Link flags of s that apply to this port (any port when port is None)."""
-        st = s['tc_state'] if s is not None else None
-        if st is None:
-            return set()
-        ports = st >> 12 & 0xF
-        if port is not None and not ports >> port & 1:
-            return set()
+    def ports_of(st):
+        return [i for i in range(4) if st >> (12 + i) & 1]
+
+    def link_bits(st):
         return {b for b in TC_LINK_TEXT if st & b}
 
+    def ambiguous(st):
+        # Several ports and several link flags: the word does not say which is which.
+        return len(ports_of(st)) > 1 and len(link_bits(st)) > 1
+
+    def texts(bits):
+        return [TC_LINK_TEXT[b] for b in sorted(TC_LINK_TEXT) if b in bits]
+
     def segment(s, port):
-        kid = [k for k in slaves if k.get('parent') is s and k['prev_port'] == port]
-        if kid:
+        if port == 0:
+            ev = next(e for e in events if e['slave'] is s and e['port'] == 0)
+            return _segment(ev)
+        kids = [k for k in slaves if k.get('parent') is s]
+        on_port = [k for k in kids if k['prev_port'] == port]
+        if on_port:
             return 'between %s port %s and %s port A' % (_label(s), PORT_LETTER[port],
-                                                        _label(kid[0]))
+                                                        _label(on_port[0]))
+        if any(k['prev_port'] is None for k in kids):
+            return ('at %s port %s (prev_port not given: which slave hangs there was not '
+                    'checked)' % (_label(s), PORT_LETTER[port]))
         return 'at %s port %s (nothing configured there in the file)' % (
             _label(s), PORT_LETTER[port])
 
-    missing, explained = [], set()
+    missing, explained, covered = [], set(), set()
     for s in order:
-        p = s['parent']
-        if not gone(s) or (p is not None and gone(p)):
+        if not gone(s):
+            continue
+        a, top = s['parent'], True
+        while a is not None:          # a slave with no State between two gone ones
+            if gone(a):               # still belongs to the upper group
+                top = False
+                break
+            a = a['parent']
+        if not top:
             continue
         ev = next(e for e in events if e['slave'] is s and e['port'] == 0)
         group = [s] + [b for b in behind[s['id']] if gone(b)]
         item = {'slave': s['id'], 'name': s['name'], 'segment': _segment(ev),
-                'missing': len(group), 'last': group[-1]['id']}
-        f = flags(p, s['prev_port'])
+                'missing': len(group), 'slaves': [g['id'] for g in group]}
+        p, pp = s['parent'], s['prev_port']
+        st = p['tc_state'] if p is not None else None
         if p is None:
             item['cause'] = 'first'
             item['reason'] = ('The first slave is missing: read DevState for a link error '
                               'at the master\'s network port.')
-        elif TC_LINK_MISSING in f:
-            item['cause'] = 'link-down'
-            item['reason'] = ('%s reports no link on that port (State 0x%04X): the cable '
-                              'or connectors of this connection, or the supply of %s.'
-                              % (_label(p), p['tc_state'], _label(s)))
-        elif TC_NO_COMM in f:
-            item['cause'] = 'no-communication'
-            item['reason'] = ('%s has a physical link on that port but no communication '
-                              '(State 0x%04X). %s' % (_label(p), p['tc_state'],
-                                                      _NO_COMM_CAUSES))
-        else:
+        elif st is None:
             item['cause'] = 'unconfirmed'
-            item['reason'] = ('The break is in front of %s, but the State of %s %s. Check '
-                              'that connection and the supply of %s.'
-                              % (_label(s), _label(p),
-                                 'was not given' if p['tc_state'] is None
-                                 else 'flags no link problem on that port',
-                                 _label(s)))
-        if f and s['prev_port'] is None:
-            item['reason'] += (' prev_port was not given, so the port of the flag was '
-                               'not checked against the topology.')
-        if item['cause'] in ('link-down', 'no-communication') and s['prev_port'] is not None:
-            explained.add((p['id'], s['prev_port']))
+            item['reason'] = ('The break is in front of %s, but the State of %s was not '
+                              'given. Check that connection and the supply of %s.'
+                              % (_label(s), _label(p), _label(s)))
+        else:
+            ports, bits = ports_of(st), link_bits(st)
+            port = pp if pp is not None else (ports[0] if len(ports) == 1 else None)
+            if port is not None:
+                covered.add((p['id'], port))
+            if bits and not ports:
+                item['cause'] = 'unconfirmed'
+                item['reason'] = ('The State of %s (0x%04X) flags a link problem but names '
+                                  'no port. The break is most likely in front of %s: check '
+                                  'that connection and its supply.' % (_label(p), st, _label(s)))
+            elif ambiguous(st) and (port is None or port in ports):
+                item['cause'] = 'ambiguous'
+                item['reason'] = ('The State of %s (0x%04X) sets several link flags for '
+                                  'ports %s: which flag belongs to which port cannot be '
+                                  'told. The break is in front of %s either way: no link, '
+                                  'or a link without communication.'
+                                  % (_label(p), st, ', '.join(PORT_LETTER[i] for i in ports),
+                                     _label(s)))
+            elif port in ports and TC_LINK_MISSING in bits:
+                item['cause'] = 'link-down'
+                item['reason'] = ('%s reports no link on port %s (State 0x%04X): the cable '
+                                  'or connectors of this connection, or the supply of %s.'
+                                  % (_label(p), PORT_LETTER[port], st, _label(s)))
+            elif port in ports and TC_NO_COMM in bits:
+                item['cause'] = 'no-communication'
+                item['reason'] = ('%s has a physical link on port %s but no communication '
+                                  '(State 0x%04X). %s' % (_label(p), PORT_LETTER[port], st,
+                                                          _NO_COMM_CAUSES))
+            else:
+                item['cause'] = 'unconfirmed'
+                item['reason'] = ('The break is in front of %s, but the State of %s (0x%04X) '
+                                  'flags no link problem on the port to it. Check that '
+                                  'connection and the supply of %s.'
+                                  % (_label(s), _label(p), st, _label(s)))
+            if item['cause'] in ('link-down', 'no-communication'):
+                explained.add((p['id'], port))
+                if pp is None:
+                    item['reason'] += (' prev_port was not given: that %s hangs off port %s '
+                                       'was assumed, not checked.'
+                                       % (_label(s), PORT_LETTER[port]))
+        item['certain'] = item['cause'] in ('link-down', 'no-communication')
+        present = [b for b in behind[s['id']] if b['tc_state'] is not None and not gone(b)]
+        if present:
+            item['certain'] = False
+            item['reason'] += (' But %s, behind it, is present, which a break here would not '
+                               'allow: check prev/prev_port and the readings.'
+                               % _label(present[0]))
         missing.append(item)
 
     links = []
     for s in order:
         st = s['tc_state']
-        if st is None or gone(s):
+        if st is None or gone(s) or not link_bits(st):
             continue
-        for port in range(4):
-            f = flags(s, port)
-            if not f or (s['id'], port) in explained:
-                continue
-            item = {'slave': s['id'], 'name': s['name'], 'port': PORT_LETTER[port],
-                    'segment': segment(s, port), 'hex': '0x%04X' % st,
-                    'flags': [TC_LINK_TEXT[b] for b in sorted(TC_LINK_TEXT) if b in f]}
-            if TC_NO_COMM in f:
-                item['reason'] = _NO_COMM_CAUSES
-            links.append(item)
-        if st & (TC_NO_COMM | TC_LINK_MISSING | TC_LINK_EXTRA) and not st >> 12:
-            links.append({'slave': s['id'], 'name': s['name'], 'port': None,
-                          'segment': 'at %s, port not named' % _label(s),
-                          'hex': '0x%04X' % st,
-                          'flags': [TC_LINK_TEXT[b] for b in sorted(TC_LINK_TEXT)
-                                    if st & b]})
+        ports, bits = ports_of(st), link_bits(st)
+        base = {'slave': s['id'], 'name': s['name'], 'hex': '0x%04X' % st}
+        if not ports:
+            links.append(dict(base, port=None, segment='at %s, port not named' % _label(s),
+                              flags=texts(bits)))
+        elif ambiguous(st):
+            left = [i for i in ports if (s['id'], i) not in covered]
+            if left:
+                links.append(dict(base, port=', '.join(PORT_LETTER[i] for i in ports),
+                                  segment='at %s ports %s' % (
+                                      _label(s), ', '.join(PORT_LETTER[i] for i in ports)),
+                                  flags=texts(bits),
+                                  reason='Several ports and several flags: which flag '
+                                         'belongs to which port cannot be told.'))
+        else:
+            for port in ports:
+                if (s['id'], port) in explained:
+                    continue
+                item = dict(base, port=PORT_LETTER[port], segment=segment(s, port),
+                            flags=texts(bits))
+                if TC_NO_COMM in bits:
+                    item['reason'] = _NO_COMM_CAUSES
+                links.append(item)
 
     not_op = []
     for s in order:
@@ -936,7 +1002,9 @@ def _states(slaves, events):
 
 
 def _dropouts(slaves, events, rise):
-    """Slaves at the top of a group that went missing together, in path order."""
+    """Slaves at the top of a group that went missing together, in path order. rise:
+    per slave id, how often it went missing in the period looked at (the rise between
+    two readings, or the count above the start-up value); None = not known."""
     order, behind = _behind(slaves, events)
     out = []
     for s in order:
@@ -997,37 +1065,35 @@ def localise(slaves, baseline=None):
         return now - before
 
     has_np = any(s['not_present'] is not None for s in slaves)
-    dropouts, since_start = [], []
+    dropouts, since_start, low = [], [], None
     if has_np:
         # TwinCAT counts the start-up once, so every slave reads the same low value
         # after an activation. More than that means it went missing since: perhaps
         # long ago, perhaps still. A link that stays down raises no count between two
-        # readings, so this is read with and without a baseline.
-        low = min(s['not_present'] for s in slaves if s['not_present'] is not None)
-        excess = {s['id']: None if s['not_present'] is None else s['not_present'] - low
-                  for s in slaves}
+        # readings, so this is read with and without a baseline. Nothing can go missing
+        # less often than the slave next to the master, so its count is the start-up
+        # value; a lower count elsewhere was reset or the slave was added later.
+        root = next(ev['slave'] for ev in events if ev['master'])
+        counts = [s['not_present'] for s in slaves if s['not_present'] is not None]
+        low = root['not_present'] if root['not_present'] is not None else min(counts)
+        below = [s for s in slaves if s['not_present'] is not None and s['not_present'] < low]
+        excess = {s['id']: None if s['not_present'] is None or s in below
+                  else s['not_present'] - low for s in slaves}
         since_start = _dropouts(slaves, events, excess)
-        if since_start:
-            notes.append('not_present was read against the lowest count, %d, taken as '
-                         'the start-up value: a higher count means the slave went '
-                         'missing since the configuration was last activated, not when, '
-                         'and not whether it is still missing (tc_state says that).' % low)
-        elif base is None:
-            notes.append('Every slave has the same not_present count (%d): nothing went '
-                         'missing since the start-up, unless the whole network did. For '
-                         'dropouts that come and go, pass an earlier reading as '
-                         '--baseline.' % low)
+        if below:
+            notes.append('not_present lower than the first slave\'s (%d), so added, '
+                         'replaced or reset since the start-up; not used: %s.'
+                         % (low, '; '.join(_label(s) for s in below)))
     if has_np and base is not None:
         base_np = {s['id']: s['not_present'] for s in baseline}
-        rise = {}
+        rise, np_unread = {}, []
         for s in slaves:
             now, before = s['not_present'], base_np.get(s['id'])
             if now is None:
                 rise[s['id']] = None
             elif before is None:
-                rise[s['id']] = now
-                if now:
-                    unread.append('%s not_present' % _label(s))
+                rise[s['id']] = None      # no rise known; the since-start count still is
+                np_unread.append(_label(s))
             elif now < before:
                 rise[s['id']] = now
                 cleared.append('%s not_present' % _label(s))
@@ -1036,12 +1102,26 @@ def localise(slaves, baseline=None):
         dropouts = _dropouts(slaves, events, rise)
         rose = {d['slave'] for d in dropouts}
         since_start = [d for d in since_start if d['slave'] not in rose]
+        if np_unread:
+            notes.append('not_present was not in the baseline, so no rise is known, only '
+                         'the count since the start-up: %s.' % '; '.join(np_unread))
+    if since_start:
+        notes.append('not_present was read against the first slave\'s count, %d, taken as '
+                     'the start-up value: a higher count means the slave went missing '
+                     'since the configuration was last activated, not when, and not '
+                     'whether it is still missing (tc_state says that).' % low)
+    elif has_np and base is None:
+        notes.append('No slave has a higher not_present count than the first one (%d): '
+                     'nothing went missing since the start-up, unless the whole network '
+                     'did. For dropouts that come and go, pass an earlier reading as '
+                     '--baseline.' % low)
 
     has_state = any(s['tc_state'] is not None for s in slaves)
     missing, links, not_op = _states(slaves, events) if has_state else ([], [], [])
-    gone_now = {m['slave'] for m in missing}
+    by_id = {s['id']: s for s in slaves}
     for d in since_start:
-        d['still_missing'] = d['slave'] in gone_now
+        st = by_id[d['slave']]['tc_state']
+        d['still_missing'] = None if st is None else bool(st & TC_NOT_PRESENT)
 
     kinds_seen = {k for s in slaves for _, k in s['counters']}
     findings, lost, forwarded = [], [], []
@@ -1114,6 +1194,10 @@ def localise(slaves, baseline=None):
         result['verdict'] = 'dropout'
     elif not_op:
         result['verdict'] = 'not-op'
+    if missing:
+        # Slaves gone now outrank counts that may be old; the fault, if any, stays in
+        # result['fault'] and is reported below the missing segment.
+        result['verdict'] = 'missing'
     if 'fwd' not in kinds_seen and 'invalid' not in kinds_seen and 'rx' not in kinds_seen \
             and 'crc' in kinds_seen and findings:
         notes.append('Only master-shown counts were given. If the master shows first-'
@@ -1128,7 +1212,7 @@ def localise(slaves, baseline=None):
     if unread:
         notes.append('Not read in the baseline, so the whole count was used, not the '
                      'rise: %s.' % '; '.join(unread))
-    if result['verdict'] in ('fault', 'forwarded-only', 'lost-link') and base is None:
+    if (findings or forwarded or lost) and base is None:
         notes.append('One reading cannot tell a live fault from old counts: a few '
                      'errors at power-up, or when a neighbour is switched off, are '
                      'normal. Clear the counters, run the machine, read again, and '
@@ -1220,8 +1304,8 @@ def _ethercat_devices(path):
         for dev in root.iter('Device'):
             boxes = list(dev.iter('Box'))
             if any(_own(b, 'EtherCAT') is not None for b in boxes):
-                name = _own(dev, 'Name')
-                name = (name.text or '').strip() if name is not None else ''
+                elem = _own(dev, 'Name')
+                name = (elem.text or '').strip() if elem is not None else os.path.basename(fn)
                 if name in ('', '__FILENAME__'):
                     # A device kept in its own .xti stores this placeholder: the
                     # device's name is the file's name.
@@ -1397,6 +1481,9 @@ def print_localised(r):
     print('%d slaves, topology %s, %s.' % (r['slaves'], r['topology'],
                                          'two readings compared' if r['baseline'] else 'one reading'))
     f = r['fault']
+    if r['missing']:
+        m = r['missing'][0]
+        print('\nSLAVES MISSING NOW: %s' % m['segment'])
     if f:
         print('\nFAULT LOCATION: %s' % f['segment'])
         print(_wrap('First port in frame order with errors: slave %s port %s (%s: %s).'
@@ -1411,27 +1498,22 @@ def print_localised(r):
                     'both ends; supply of both devices; then swap the devices. Inside '
                     'one terminal block the "cable" is the contacts between the two '
                     'terminals.'))
-    elif r['verdict'] == 'forwarded-only':
+    elif r.get('forwarded_first'):
         ff = r['forwarded_first']
         print('\nNO LOCATION: forwarded errors only, first at slave %s port %s.'
               % (ff['slave'], ff['letter']))
-    elif r['verdict'] == 'missing':
-        m = r['missing'][0]
-        print('\nSLAVES MISSING NOW: %s' % m['segment'])
-    elif r['verdict'] != 'clean':
-        print('\nNo frame errors. See below.')
-    else:
-        print('\nNo errors found.')
+    elif not r['missing']:
+        print('\nNo errors found.' if r['verdict'] == 'clean' else '\nNo frame errors. See below.')
     if r['missing']:
         print('\nMissing now (tc_state: not present), in path order:')
         for m in r['missing']:
             n = m['missing']
-            which = 'slave %s' % m['slave'] if n == 1 else 'slave %s to %s' % (
-                m['slave'], m['last'])
+            which = 'slave %s' % m['slave'] if n == 1 else 'slave %s and %d behind it' % (
+                m['slave'], n - 1)
             print(_wrap('- %s: %d slave%s missing, %s' % (
                 m['segment'], n, '' if n == 1 else 's', which), indent='  '))
             print(_wrap(m['reason'], indent='    '))
-        print(_wrap('A link that stays down raises no counter between two readings; the '
+        print(_wrap('A slave that is missing raises no counter between two readings; the '
                     'State words are the evidence.'))
     if r['links']:
         print('\nLink flags in tc_state:')
@@ -1476,7 +1558,7 @@ def print_localised(r):
                     'the supply of that slave.'))
     if r['since_start']:
         print('\nWent missing together since the start-up (not-present count above the '
-              'lowest):')
+              'first slave\'s):')
         for d in r['since_start']:
             text = '- %s: %d time%s, with the %d slave%s behind it' % (
                 d['segment'], d['count'], '' if d['count'] == 1 else 's',
@@ -1569,7 +1651,8 @@ def main(argv=None):
                 if text is None:
                     vals.append(None)
                     continue
-                if text.strip().isdigit() and text.strip() != '0':
+                bare = text.strip().replace('_', '')
+                if bare.isdigit() and int(bare) != 0:
                     raise InputError('%s: write emergency values in hex, 0x%s: TwinCAT\'s '
                                      'logger shows them in hex without the 0x'
                                      % (text, text.strip()))

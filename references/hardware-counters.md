@@ -117,7 +117,7 @@ starting with `#` are comments.
 | `A_lost` … `D_lost` | Lost link counter, 0x0310 + p |
 | `A_crc` … `D_crc` | A per-port error count shown by the master, when the raw registers are not available |
 | `not_present` | Per slave: how often the master lost it. In TwinCAT the second number of the Online tab's `Changes` column |
-| `tc_state` | Per slave: TwinCAT's `State` word (`InfoData.State`), hex as `0x0101`. What the master sees now, including the link of each port. Not an AL status: do not put one here |
+| `tc_state` | Per slave: TwinCAT's `State` word (`InfoData.State`): `0x0101`, `16#0101` or decimal `257`; bare hex digits (`0101`) are refused. What the master sees now, including the link of each port. Not an AL status: do not put one here |
 
 Leave a cell empty when the value was not read; empty is not zero. Use only the columns you
 have.
@@ -160,9 +160,10 @@ behind the break: the tool names the connection into it. If the slaves behind it
 rise, it reports only a suspicion (the slave itself may have restarted or lost its supply).
 
 **A link that stays down raises no count** between two readings, so a rise alone misses it.
-The tool therefore also reads `not_present` against the lowest count in the file, taken as
-the start-up value (TwinCAT counts the start-up once, so every slave reads 1 after an
-activation): a group above it went missing since the last activation, perhaps still. Whether
+The tool therefore also reads `not_present` against the first slave's count, taken as the
+start-up value (TwinCAT counts the start-up once, so every slave reads 1 after an
+activation, and nothing goes missing less often than the slave next to the master): a group
+above it went missing since the last activation, perhaps still. Whether
 it is missing *now* is in `tc_state`. With that column the tool names, for each group of
 slaves that are not present, the connection in front of the first one, and confirms it when
 the slave upstream reports no link (or a link without communication) on that port. It also

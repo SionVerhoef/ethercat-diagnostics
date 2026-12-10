@@ -99,7 +99,8 @@ one is open. In short:
    then: collect the port error counters and run `localise`.
 5. **Identity.** A slave stuck in INIT or PREOP after a swap: compare vendor, product code
    and revision (CoE 0x1018) with the configuration. Some drives change product code with
-   their operating mode; identical devices swapped pass every check (serial: 0x1018:04).
+   their operating mode; identical devices swapped pass the check unless the serial is
+   checked (0x1018:04).
 6. **Clocks.** Sync errors with clean counters: master timing and DC settings.
 
 ## What EtherCAT is not

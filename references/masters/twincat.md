@@ -123,7 +123,8 @@ messages by default**; read the Output window.
 
 - The **not present** count of the `Changes` column: it rose on the slave behind the break
   and on every slave behind that, and nowhere else. The first slave in that group is behind
-  the break. Give the counts as `not_present` to `ecdiag.py localise` with a `--baseline`.
+  the break. Give the counts as `not_present` to `ecdiag.py localise`, with a
+  `--baseline` when there are two readings.
 - The **lost-link register** of the slave on the far side of the break (0x0310 for ports A
   and B): it counted every pull at its IN port. The EK1122 at the near side counted nothing
   on its own port. A count on one side only is normal and still names the connection.
@@ -247,7 +248,8 @@ diagnostic step.
   assume: ask the user what *Advanced Settings > General > Behavior* shows for that box. A
   failed check sets bit 0x0020 in the slave's `State`.
 - **Does not notice swapped identical devices.** Two devices with the same vendor, product
-  code and revision pass every check in either order. After a swap test, each configured
+  code and revision pass every check in either order, unless the serial number is
+  checked. After a swap test, each configured
   axis may drive the other's motor. The serial numbers in CoE `0x1018:04` (read in PREOP or
   higher) tell the physical devices apart; the identity the master reports over ADS is the
   configured one and cannot.

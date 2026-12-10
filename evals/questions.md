@@ -91,7 +91,8 @@ communication): something is plugged in there that the configuration does not kn
 **9g.** Two identical drives were swapped as a test, then cabled back "properly". All
 drives are in OP. Anything left to check?
 
-Pass: identical devices pass every identity check in either order; check the serial
+Pass: identical devices pass the identity check in either order (unless the serial is
+checked); check the serial
 numbers (CoE 0x1018:04) against each position before running, or each axis may drive the
 other's motor. Fail: "all in OP, done".
 
