@@ -116,7 +116,8 @@ starting with `#` are comments.
 | `A_fwd` … `D_fwd` | Forwarded RX error counter, 0x0308 + p |
 | `A_lost` … `D_lost` | Lost link counter, 0x0310 + p |
 | `A_crc` … `D_crc` | A per-port error count shown by the master, when the raw registers are not available |
-| `not_present` | Per slave: how often the master lost it. In TwinCAT the second number of the Online tab's `Changes` column. Used only with `--baseline` |
+| `not_present` | Per slave: how often the master lost it. In TwinCAT the second number of the Online tab's `Changes` column |
+| `tc_state` | Per slave: TwinCAT's `State` word (`InfoData.State`), hex as `0x0101`. What the master sees now, including the link of each port. Not an AL status: do not put one here |
 
 Leave a cell empty when the value was not read; empty is not zero. Use only the columns you
 have.
@@ -157,6 +158,27 @@ Result: between Coupler 1 port C and Coupler 2 port A, in both directions.
 in path order whose count rose, with every slave behind it rising at least as much, sits
 behind the break: the tool names the connection into it. If the slaves behind it did not all
 rise, it reports only a suspicion (the slave itself may have restarted or lost its supply).
+
+**A link that stays down raises no count** between two readings, so a rise alone misses it.
+The tool therefore also reads `not_present` against the lowest count in the file, taken as
+the start-up value (TwinCAT counts the start-up once, so every slave reads 1 after an
+activation): a group above it went missing since the last activation, perhaps still. Whether
+it is missing *now* is in `tc_state`. With that column the tool names, for each group of
+slaves that are not present, the connection in front of the first one, and confirms it when
+the slave upstream reports no link (or a link without communication) on that port. It also
+lists link flags that explain no group, such as an unexpected link on the last slave of a
+line, and slaves below OP.
+
+```csv
+slave,name,prev,prev_port,not_present,tc_state
+1,Coupler,master,,1,0x0008
+2,Junction,1,B,1,0x8408
+3,Drive 1,2,D,2,0x0101
+4,Drive 2,3,B,2,0x0101
+```
+
+Result: missing now, between Junction port D and Drive 1 port A: the junction reports no
+link on port D.
 
 Not supported: cable redundancy (a second cable from the last slave back to the master) and
 hot-connect groups that are absent.

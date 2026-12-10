@@ -26,7 +26,11 @@ instead. Never claim a fault is confirmed unless the user measured it on the mac
 2. **Read only. Never change a running network.** This skill works from what the user
    pastes, exports or reads off a screen. Do not write registers, clear counters, request
    states, restart a master or activate a configuration; tell the user what to do and why.
-   Every one of those can stop a machine.
+   Every one of those can stop a machine. When you run on the engineering PC and can reach
+   the master, you may **read** its diagnostics yourself instead of asking for pastes:
+   TwinCAT over ADS, read commands only, with the reads listed in
+   `references/masters/twincat.md`. Never an ADS write or read-write, a raw EtherCAT command
+   or an SDO download.
 3. **Never switch off or lengthen a watchdog to make an error go away**, and never suggest
    a sync manager watchdog of 0. The watchdog is what puts outputs in their safe state when
    communication stops. Find why the data stopped arriving.
@@ -56,6 +60,7 @@ python3 scripts/ecdiag.py al 0x001B                # AL status code (register 0x
 python3 scripts/ecdiag.py state 0x14               # AL status (0x0130)
 python3 scripts/ecdiag.py dl 0x5A33                # DL status (0x0110): link per port
 python3 scripts/ecdiag.py sdo 0x06090011           # CoE SDO abort code
+python3 scripts/ecdiag.py emcy 0x8188 0x11         # CoE emergency: code class, error register
 python3 scripts/ecdiag.py twincat state 0x0101     # TwinCAT slave State (InfoData.State)
 python3 scripts/ecdiag.py twincat devstate 0x0C01  # TwinCAT master DevState
 python3 scripts/ecdiag.py twincat topology <folder>  # prev/prev_port for localise, from .xti files
@@ -73,7 +78,11 @@ python3 scripts/ecdiag.py localise counters.csv [--baseline before.csv]
   the slaves are cabled. It walks the path the frame takes and names the cable segment.
   **You write the CSV** from whatever the user has: a pasted table, a screenshot, a PLC
   export. Format and method: `references/hardware-counters.md`. Give `--baseline` whenever
-  the user has two readings: counts that did not rise are history, not a fault.
+  the user has two readings: counts that did not rise are history, not a fault. Under
+  TwinCAT add each slave's `State` word as `tc_state`: a link that stays down raises no
+  counter, and only the state words show it.
+- **`emcy`**: write the values in hex with `0x`. TwinCAT's logger prints them in hex
+  without it, and the tool refuses bare digits rather than read them as decimal.
 
 ## Workflow
 
@@ -89,7 +98,8 @@ one is open. In short:
 4. **Counters.** If frames are lost, the working counter is wrong or slaves drop out now and
    then: collect the port error counters and run `localise`.
 5. **Identity.** A slave stuck in INIT or PREOP after a swap: compare vendor, product code
-   and revision (CoE 0x1018) with the configuration.
+   and revision (CoE 0x1018) with the configuration. Some drives change product code with
+   their operating mode; identical devices swapped pass every check (serial: 0x1018:04).
 6. **Clocks.** Sync errors with clean counters: master timing and DC settings.
 
 ## What EtherCAT is not
