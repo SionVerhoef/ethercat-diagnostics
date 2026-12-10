@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- `ecdiag.py localise`: a `tc_state` column (TwinCAT `InfoData.State`). Names the
+  connection in front of each group of slaves that is missing now, confirmed by the
+  upstream slave's link flag (no link, or link without communication), and lists other
+  link flags and slaves below OP. `not_present` is also read against the first slave's count, with
+  or without a baseline, so a link that stays down is no longer reported as "No errors
+  found". Found on a production machine where two equal readings hid 24 missing slaves.
+- `ecdiag.py emcy <code> [<register>]`: the CiA 301 class of a CoE emergency code and the
+  bits of the error register; refuses bare digits, which TwinCAT's logger prints in hex.
+- `ecdiag.py twincat topology`: a device named `__FILENAME__` in its `.xti` takes the file
+  name.
+- `references/masters/twincat.md`, from a read-only session on a production machine under
+  build 4026.28: reading the master over ADS (which reads, at which address, what never to
+  send), an empty Online tab caused by a wrong device NetId, link without communication,
+  the logger's lines, the product code checked by default, `CheckRevisionNoType` values
+  (meaning still open), swapped identical devices, `PortPhys` stored in decimal, and the
+  `Tc2_EtherCAT` blocks of library version 3.8.2.0, and member types confirmed on
+  version 3.4.3.0.
+- `references/triage.md`: link without communication, the swap test and checking serials
+  afterwards, product codes that change with a drive's operating mode, CoE emergencies and
+  the 0x10F3 diagnosis history.
+- `SKILL.md`: an agent on the engineering PC may read the master over ADS, read commands
+  only.
+- `evals/questions.md`: eight cases and two traps from the production field test, synthetic.
 - `ecdiag.py twincat topology <project folder>`: reads the TwinCAT project files and prints
   the `slave,name,prev,prev_port` rows for `localise`, from `PortABoxInfo`. Leaves out
   disabled boxes and boxes that are not slaves (EK1200, or `--not-slave`), refuses unknown
