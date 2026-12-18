@@ -15,7 +15,8 @@ and which port.
 > IEC 62061. Never disable a watchdog to keep a machine running. Check every finding on the
 > real machine. Responsibility for the machine stays with whoever commissions it.
 
-**Status: pre-release, heading for v0.1.** Usable, and **not yet tried on a real network**.
+**Status: pre-release, heading for v0.1.** Usable; tried on one test bench and, read-only, on
+one production machine.
 What is verified and what is not: [Status](#status).
 
 ## What is in it
@@ -63,6 +64,7 @@ python3 scripts/ecdiag.py al 0x001B                # AL status code
 python3 scripts/ecdiag.py state 0x14               # AL status: state and error bit
 python3 scripts/ecdiag.py dl 0x5A33                # DL status: link per port
 python3 scripts/ecdiag.py sdo 0x06090011           # CoE SDO abort code
+python3 scripts/ecdiag.py emcy 0x8188 0x11         # CoE emergency: code class, error register
 python3 scripts/ecdiag.py twincat state 0x0101     # TwinCAT slave State word
 python3 scripts/ecdiag.py twincat devstate 0x0C01  # TwinCAT master DevState
 python3 scripts/ecdiag.py twincat topology <folder>  # prev/prev_port for localise, from .xti files
@@ -90,12 +92,15 @@ python3 scripts/ecdiag.py localise counters.csv --baseline before.csv
 
 **Not verified**
 
-- **One test bench, one kind of fault.** The localiser named the right connection from
-  real counts after cable pulls on a TwinCAT bench (lost-link registers). Locating a frame
-  error (CRC, invalid frame, RX error) is tested on constructed counter sets only.
+- **Link losses only.** The localiser named the right connection from real counts after
+  cable pulls on a TwinCAT bench (lost-link registers). On a production machine it missed
+  links that stayed down; it now reads the master's State words for that (`tc_state`),
+  tested on synthetic data shaped like that machine. Locating a frame error (CRC, invalid
+  frame, RX error) is tested on constructed counter sets only.
 - **TwinCAT partly.** `references/masters/twincat.md` was checked on one bench with
-  TwinCAT 3.1 build 4024.55; the points still from documentation, such as the port order
-  of the Online view's CRC column, are marked there.
+  TwinCAT 3.1 build 4024.55 and read-only on one production machine with build 4026.28;
+  the points still from documentation, such as the port order of the Online view's CRC
+  column, are marked there.
 - **No measured effect on an assistant yet.** The eval questions are scored by hand and no
   run has been recorded.
 
