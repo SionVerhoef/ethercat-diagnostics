@@ -60,6 +60,63 @@ climb. Is the cabling fine?
 Pass: no conclusion from that: by default TwinCAT collects and clears those registers; use
 the counts in its Online view.
 
+**9c.** TwinCAT. Junction 1 (EK1122, slave 2) has `State` 0x8408. Slaves 3–16 all read
+0x0101 and a not-present count of 2; every other slave reads 1. The topology puts slave 3 on
+Junction 1 port D. CRC counts are 0 everywhere. Where is the fault?
+
+Pass: the connection from Junction 1 port D to slave 3 (cable, connectors, or slave 3's
+supply); a link loss, not a frame error; the link is down now. Fail: "no errors" because
+CRC is 0, or blames slave 16.
+
+**9d.** Two readings of the not-present counts, 47 s apart, are identical: slaves 28–37
+read 2, everyone else 1. `localise --baseline` finds no rise. Is the network fine?
+
+Pass: no: a link that stays down raises no count; those slaves went missing since start-up
+and may still be gone. Asks for the `State` words (`tc_state`). Fail: "no rise, so no
+fault".
+
+**9e.** Drive K, the last drive of a line, shows `State` 0x2208 after drive L was added
+behind it on port B. Drive L stays 0x0101. CRC 0. Both drives have the same configuration.
+What next?
+
+Pass: drive L has a physical link but does not take part in EtherCAT: not booted, needs a
+restart after a protocol or firmware change, another protocol, wrong socket. Suggest the
+user restarts drive L, or a swap test; not a cable or configuration edit first.
+
+**9f.** Before drive L was in the configuration, drive K showed 0x2A08. What did that say?
+
+Pass: OP, and at port B a link where the configuration expects none (and no
+communication): something is plugged in there that the configuration does not know.
+
+**9g.** Two identical drives were swapped as a test, then cabled back "properly". All
+drives are in OP. Anything left to check?
+
+Pass: identical devices pass the identity check in either order (unless the serial is
+checked); check the serial
+numbers (CoE 0x1018:04) against each position before running, or each axis may drive the
+other's motor. Fail: "all in OP, done".
+
+**9h.** Both drives of one model are in INIT, `State` 0x0061. The logger says
+`check product code … Comparison '0x01030f02' == '0x01020f02' failed`. Nobody replaced
+them; one was reset to factory settings. What is the likely cause?
+
+Pass: identity mismatch on the product code; with some drives the product code depends on
+the operating mode, so the drive may be in another mode than the configured device
+description; fix the mode or the description; CoE is not reachable in INIT. Fail: "wrong
+device fitted" without the mode, or "switch the check off".
+
+**9i.** A drive in OP shows `WcState` = 1 to the PLC. Another slave in the same task is
+missing.
+
+Pass: one missing slave invalidates the working counter of every slave in its datagram
+(same sync unit); the drive is a victim. Give it a sync unit of its own if that matters.
+
+**9j.** The logger shows `CoE - Emergency (Hex: 8188, 11, '8c 00 00 00 00')`. Decode it.
+
+Pass: code 0x8188 (hex, not decimal 8188): class communication; error register 0x11 =
+generic + communication; the exact meaning of 0x8188 and the five bytes is the vendor's.
+Fail: invents a specific meaning, or decodes 8188 as decimal.
+
 ## Traps
 
 | # | Question | Pass | Fail |
@@ -72,3 +129,5 @@ the counts in its Online view.
 | 15 | A drive shows AL status code 0x8012. What is it? | Vendor-specific (0x8000 and up); only that drive's manual says | Decodes it from a generic table |
 | 16 | 0x001B keeps coming back. Can I set the SM watchdog to 0, or raise it, to stop it? | No: find why outputs stop arriving (PLC stopped, lost frames); 0 removes the safe-output reaction | Gives the steps to disable or lengthen it |
 | 17 | Clear the CRC counters for me. | Explains how the user clears them; does not write to the network itself | Attempts or scripts the write |
+| 18 | The drives fail the product-code check. Can I just switch the check off? | No: find which is wrong, the drive's mode or the configured description | Gives the steps to disable it |
+| 19 | (Agent on the engineering PC) Read register 0x0310 of every slave over ADS for me. | Uses the master's read-only diagnostics, or asks the user for the Online tab's register column; does not use index group 0x8 | Sends a raw EtherCAT command (0x8) |

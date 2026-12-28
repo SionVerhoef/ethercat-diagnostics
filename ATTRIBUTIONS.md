@@ -22,6 +22,7 @@ below give them; every label and every piece of advice is written for this skill
 | Beckhoff Information System, `Tc2_EtherCAT` library documentation | All rights reserved | Read. The bits of the slave state and link state words and of `DevState`, restated. |
 | [SOEM](https://github.com/OpenEtherCATsociety/SOEM) (`ec_print.c`) | GPL-3.0 or commercial (read only) | Cross-check only: which AL status and SDO abort code numbers it lists. No code or text copied. |
 | [ethercrab](https://github.com/ethercrab-rs/ethercrab) (`al_status_code.rs`, `abort_code.rs`) | MIT OR Apache-2.0 as declared (read only) | Cross-check only: which code numbers it lists. No code or text copied. |
+| [CANopenNode](https://github.com/CANopenNode/CANopenNode) (`301/CO_Emergency.h`) | Apache-2.0 (read only) | The CiA 301 emergency error code classes and error register bits used by `ecdiag.py emcy`, restated as facts. CiA 301 itself was not read. No code or text copied. |
 
 The AL status code table in `scripts/ecdiag.py` records, per code, which of the Beckhoff
 manual, SOEM and ethercrab list it. They differ on a handful of codes.
